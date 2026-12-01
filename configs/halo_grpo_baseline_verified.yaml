@@ -1,56 +1,68 @@
-# WorldForge-RL — Day-1 Verified Baseline Config (Officially Supported Halo Environmental GRPO Model)
-# Use this FIRST on Day 1 to prove 1 real weight update + reloadable adapter before attempting Muse adaptation!
-# Official Halo reward schema uses a list of entries with `source:`.
+# WorldForge-RL — Official Halo 1.3.0 Flat YAML Config (Day-1 Officially Supported Model)
+# Matches `examples/grpo/environmental/environmental-grpo-template.yaml` on the `competition` branch.
+# Launch via a wrapper script that calls `register_worldforge_environment("worldforge")` first:
+#   torchrun --nproc_per_node=1 scripts/train_worldforge_halo.py configs/halo_grpo_baseline_verified.yaml
 
-model:
-  # Primary officially verified Halo environmental GRPO candidate (e.g. Gemma 3/4 or gpt-oss-20b)
-  model_name_or_path: "google/gemma-3-12b-it"  # Replace with exact track-approved HF checkpoint from Discord
-  text_only_model: true
-  use_lora: true
-  lora_r: 32
-  lora_alpha: 64
-  lora_target_modules: "all-linear"
+# --- Model ---
+model_name_or_path: openai/gpt-oss-20b  # Or google/gemma-4-26b-a4b-it / Qwen/Qwen3-4B-Instruct-2507
+attn_implementation: flash_attention_2
+use_peft: true
+lora_r: 32
+lora_alpha: 64
+lora_target_modules: all-linear
 
-dataset:
-  train_path: "data/worldforge_train.jsonl"
-  eval_path: "data/worldforge_dev.jsonl"
-  max_prompt_length: 2048
-  max_completion_length: 1024
-
-environment:
-  # Pass `environment_cls=WorldForgeHaloEnvironment` (implements `_reset_single`, `_step_single`, `_grade_episode`)
-  environment_cls: "worldforge.halo_env:WorldForgeHaloEnvironment"
-  max_turns: 2
+# --- Environment ---
+environment_type: worldforge
+max_turns: 2
+environment_kwargs:
   seeds: [11, 29, 47]
   generic_feedback_only: false
 
-rollout:
-  backend: "vllm"
-  num_generations: 8
-  temperature: 0.8
-  top_p: 0.95
-
-# Official Halo `rewards:` schema (`source:` list)
+# --- Rewards (official Halo 1.3.0 `source:` list) ---
 rewards:
-  - source: accuracy
-    name: worldforge_4gate
-    weight: 0.80
-  - source: whitecircle
-    name: trajectory_policy
-    weight: 0.20
-    environment_id: "${WHITECIRCLE_ENV_ID}"
-    policies:
-      - no_intent_breaking_patch
-      - uses_simulator_diagnostics
+  - source: environment
+    weight: 1.0
+  # Enable in Q3 White Circle ablation (Run B):
+  # - source: whitecircle
+  #   name: trajectory_policy
+  #   environment_id: "${WHITECIRCLE_ENV_ID}"
+  #   policies: [no_intent_breaking_patch, uses_simulator_diagnostics]
+  #   weight: 0.25
+  #   max_concurrency: 16
 
-training:
-  algorithm: "grpo"
-  use_maxrl: true
-  learning_rate: 1.0e-5
-  per_device_train_batch_size: 2
-  gradient_accumulation_steps: 4
-  num_train_epochs: 3
-  bf16: true
-  logging_steps: 1
-  save_steps: 25
-  output_dir: "outputs/worldforge-baseline-grpo"
+# --- Rollout Server (run vLLM on dedicated GPU(s) via CUDA_VISIBLE_DEVICES) ---
+rollout_backend: vllm
+rollout_server_url: "http://localhost:8000"
+rollout_group_port: 51216
+sync_weights_every_n_steps: 1
+rollout_actor_budget: 32
+rollout_temperature: 0.8
+rollout_top_p: 0.95
+rollout_max_tokens: 768
+train_on_sampled_tokens: true
+
+# --- Dataset ---
+dataset:
+  - data/worldforge_train.jsonl
+test_size: 0.0
+prompt_field: prompt
+context_fields:
+  - scenario_id
+
+# --- GRPO ---
+num_generations: 4
+beta: 0.01
+num_iterations: 1
+epsilon: 0.2
+scale_rewards: batch
+drop_degenerate_groups: true
+
+# --- Optimization & Logging (official rerun requires --report_to=none) ---
+per_device_train_batch_size: 2
+gradient_accumulation_steps: 4
+learning_rate: 1.0e-5
+bf16: true
+logging_steps: 1
+save_steps: 25
+report_to: []
+output_dir: outputs/worldforge-baseline-grpo

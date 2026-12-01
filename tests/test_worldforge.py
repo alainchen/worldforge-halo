@@ -107,27 +107,41 @@ def on_tick(api):
         spec = SCENARIOS["S02_frost_puddle_charge"]
         prompt = build_scenario_prompt(spec)
 
-        # Specific diagnostics mode
+        # Specific diagnostics mode (Halo 1.3.0 StepOutcome + EpisodeGrade)
         env_diag = WorldForgeHaloEnvironment(max_turns=2, generic_feedback_only=False)
         traj = env_diag._reset_single(prompt, context={"scenario_id": spec.scenario_id})
-        fb1, done1, _ = env_diag._step_single(traj, spec.partial_rule)
-        self.assertFalse(done1)
-        self.assertIn("Gate 'multi_seed_causality': FAIL", fb1)
+        out1 = env_diag._step_single(traj, spec.partial_rule)
+        self.assertFalse(out1.done)
+        self.assertIn("Gate 'multi_seed_causality': FAIL", out1.info["feedback"])
 
-        fb2, done2, _ = env_diag._step_single(traj, spec.reference_rule)
-        self.assertTrue(done2)
-        self.assertIn("PASS", fb2)
+        out2 = env_diag._step_single(traj, spec.reference_rule)
+        self.assertTrue(out2.done)
+        self.assertIn("PASS", out2.info["feedback"])
         grade = env_diag._grade_episode(traj)
-        self.assertTrue(grade.passed)
+        self.assertAlmostEqual(grade.objective, 0.90, places=3)
+        self.assertAlmostEqual(grade.shaping["turn_efficiency"], 0.0, places=3)
         self.assertAlmostEqual(grade.reward, 0.90, places=3)
 
-        # Generic feedback ablation mode ("Failed, try again")
+        # Generic feedback ablation mode ("Verification failed...")
         env_generic = WorldForgeHaloEnvironment(max_turns=2, generic_feedback_only=True)
         traj_g = env_generic._reset_single(prompt, context={"scenario_id": spec.scenario_id})
-        fb_g, done_g, _ = env_generic._step_single(traj_g, spec.partial_rule)
-        self.assertFalse(done_g)
-        self.assertNotIn("Gate '", fb_g)
-        self.assertIn("Verification failed", fb_g)
+        out_g = env_generic._step_single(traj_g, spec.partial_rule)
+        self.assertFalse(out_g.done)
+        self.assertNotIn("Gate '", out_g.info["feedback"])
+        self.assertIn("Verification failed", out_g.info["feedback"])
+
+    def test_entity_view_ergonomics_and_truncated_fence_extraction(self) -> None:
+        from worldforge.sandbox_compiler import extract_code_block
+
+        # Model passing EntityView directly instead of .id should work cleanly (no unhashable dict crash)
+        spec = SCENARIOS["S01_torch_goblin_courier"]
+        entity_obj_rule = spec.reference_rule.replace(".id", "")
+        res = self.verifier.verify(spec, entity_obj_rule)
+        self.assertTrue(res.passed_all, f"EntityView direct passing failed:\n{res.format_feedback()}")
+
+        # Truncated markdown code fence should still strip the ```python header
+        truncated = "```python\ndef on_tick(api):\n    pass\n"
+        self.assertEqual(extract_code_block(truncated), "def on_tick(api):\n    pass")
 
     def test_standalone_wrapper_and_dataset_export(self) -> None:
         env = WorldForgeRLEnvironment(max_turns=2)

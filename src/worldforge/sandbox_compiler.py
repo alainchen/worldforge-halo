@@ -191,6 +191,14 @@ class SafeWorldAPI:
             meta=dict(ent.meta),
         )
 
+    def _eid(self, ref: str | EntityView) -> str:
+        """Accept either a string entity_id or an EntityView object ergonomically."""
+        if isinstance(ref, EntityView):
+            return ref.id
+        if isinstance(ref, str):
+            return ref
+        raise RuleExecutionError(f"Expected entity_id (str) or EntityView, got {type(ref).__name__}.")
+
     # ---- Read-only queries ----
 
     @property
@@ -209,9 +217,9 @@ class SafeWorldAPI:
     def state(self) -> dict[str, Any]:
         return self._world.rule_state
 
-    def get(self, entity_id: str) -> EntityView | None:
+    def get(self, entity_id: str | EntityView) -> EntityView | None:
         self._charge_op()
-        ent = self._world.entities.get(entity_id)
+        ent = self._world.entities.get(self._eid(entity_id))
         return self._view(ent) if ent is not None else None
 
     def entities(
@@ -232,22 +240,22 @@ class SafeWorldAPI:
             out.append(self._view(ent))
         return out
 
-    def distance(self, a_id: str, b_id: str) -> float:
+    def distance(self, a_id: str | EntityView, b_id: str | EntityView) -> float:
         self._charge_op()
-        a = self._world.entities.get(a_id)
-        b = self._world.entities.get(b_id)
+        a = self._world.entities.get(self._eid(a_id))
+        b = self._world.entities.get(self._eid(b_id))
         if a is None or b is None:
             return float("inf")
         return a.distance_to(b)
 
-    def has_tag(self, entity_id: str, tag: str) -> bool:
+    def has_tag(self, entity_id: str | EntityView, tag: str) -> bool:
         self._charge_op()
-        ent = self._world.entities.get(entity_id)
+        ent = self._world.entities.get(self._eid(entity_id))
         return ent is not None and tag in ent.tags
 
-    def has_line_of_sight(self, a_id: str, b_id: str) -> bool:
+    def has_line_of_sight(self, a_id: str | EntityView, b_id: str | EntityView) -> bool:
         self._charge_op(2)
-        return self._world.has_line_of_sight(a_id, b_id)
+        return self._world.has_line_of_sight(self._eid(a_id), self._eid(b_id))
 
     def recent_events(self, event_type: str | None = None, lookback: int = 2) -> list[dict[str, Any]]:
         self._charge_op()
@@ -260,69 +268,74 @@ class SafeWorldAPI:
 
     # ---- Physics-bounded actuators ----
 
-    def attach(self, child_id: str, parent_id: str) -> bool:
+    def attach(self, child_id: str | EntityView, parent_id: str | EntityView) -> bool:
         """Physically attach a small/portable object to a nearby carrier."""
         self._charge_op(2)
-        child = self._world.entities.get(child_id)
-        parent = self._world.entities.get(parent_id)
+        cid = self._eid(child_id)
+        pid = self._eid(parent_id)
+        child = self._world.entities.get(cid)
+        parent = self._world.entities.get(pid)
         if child is None or parent is None or not child.alive or not parent.alive:
             return False
         if "static" in child.tags:
             self._world.invariant_violations.append(
-                f"tick={self._world.tick}: cannot attach static entity '{child_id}'"
+                f"tick={self._world.tick}: cannot attach static entity '{cid}'"
             )
             return False
         if child.distance_to(parent) > self.MAX_ATTACH_RANGE:
             return False
-        self._world.attachments[child_id] = parent_id
+        self._world.attachments[cid] = pid
         child.tags.add("tied")
-        self._world.log_event("attached", child_id, parent_id)
+        self._world.log_event("attached", cid, pid)
         return True
 
-    def add_tag(self, entity_id: str, tag: str) -> bool:
+    def add_tag(self, entity_id: str | EntityView, tag: str) -> bool:
         self._charge_op()
+        eid = self._eid(entity_id)
         if tag not in ALLOWED_RULE_TAGS:
             self._world.invariant_violations.append(
-                f"tick={self._world.tick}: disallowed tag '{tag}' on '{entity_id}'"
+                f"tick={self._world.tick}: disallowed tag '{tag}' on '{eid}'"
             )
             return False
-        ent = self._world.entities.get(entity_id)
+        ent = self._world.entities.get(eid)
         if ent is None or not ent.alive:
             return False
         if tag not in ent.tags:
             ent.tags.add(tag)
-            self._world.log_event("tag_added", entity_id, details={"tag": tag})
+            self._world.log_event("tag_added", eid, details={"tag": tag})
         return True
 
-    def remove_tag(self, entity_id: str, tag: str) -> bool:
+    def remove_tag(self, entity_id: str | EntityView, tag: str) -> bool:
         self._charge_op()
-        ent = self._world.entities.get(entity_id)
+        ent = self._world.entities.get(self._eid(entity_id))
         if ent is None:
             return False
         ent.tags.discard(tag)
         return True
 
-    def set_friction(self, entity_id: str, friction: float) -> bool:
+    def set_friction(self, entity_id: str | EntityView, friction: float) -> bool:
         self._charge_op()
-        ent = self._world.entities.get(entity_id)
+        eid = self._eid(entity_id)
+        ent = self._world.entities.get(eid)
         if ent is None or not ent.alive:
             return False
         if not math.isfinite(friction):
             self._world.invariant_violations.append(
-                f"tick={self._world.tick}: non-finite friction on '{entity_id}'"
+                f"tick={self._world.tick}: non-finite friction on '{eid}'"
             )
             return False
         ent.friction = max(0.02, min(5.0, float(friction)))
         return True
 
-    def apply_impulse(self, entity_id: str, dvx: float, dvy: float) -> bool:
+    def apply_impulse(self, entity_id: str | EntityView, dvx: float, dvy: float) -> bool:
         self._charge_op(2)
-        ent = self._world.entities.get(entity_id)
+        eid = self._eid(entity_id)
+        ent = self._world.entities.get(eid)
         if ent is None or not ent.alive or "static" in ent.tags:
             return False
         if not (math.isfinite(dvx) and math.isfinite(dvy)):
             self._world.invariant_violations.append(
-                f"tick={self._world.tick}: non-finite impulse on '{entity_id}'"
+                f"tick={self._world.tick}: non-finite impulse on '{eid}'"
             )
             return False
         mag = math.hypot(dvx, dvy)
@@ -334,9 +347,9 @@ class SafeWorldAPI:
         ent.vy += dvy
         return True
 
-    def move_toward(self, entity_id: str, target_x: float, target_y: float, speed: float = 3.0) -> bool:
+    def move_toward(self, entity_id: str | EntityView, target_x: float, target_y: float, speed: float = 3.0) -> bool:
         self._charge_op(2)
-        ent = self._world.entities.get(entity_id)
+        ent = self._world.entities.get(self._eid(entity_id))
         if ent is None or not ent.alive or "static" in ent.tags or "stunned" in ent.tags:
             return False
         if not (math.isfinite(target_x) and math.isfinite(target_y) and math.isfinite(speed)):
@@ -353,16 +366,18 @@ class SafeWorldAPI:
 
     def deal_damage(
         self,
-        source_id: str,
-        target_id: str,
+        source_id: str | EntityView,
+        target_id: str | EntityView,
         amount: float,
         reason: str = "emergent_effect",
         max_range: float = 5.0,
     ) -> bool:
         """Deal physically-grounded, balance-capped damage from a nearby source."""
         self._charge_op(2)
-        src = self._world.entities.get(source_id)
-        tgt = self._world.entities.get(target_id)
+        sid = self._eid(source_id)
+        tid = self._eid(target_id)
+        src = self._world.entities.get(sid)
+        tgt = self._world.entities.get(tid)
         if src is None or tgt is None or not tgt.alive:
             return False
         if not math.isfinite(amount) or amount <= 0.0:
@@ -375,7 +390,7 @@ class SafeWorldAPI:
         clamped_range = min(float(max_range), self.MAX_EFFECT_RADIUS)
         if src.distance_to(tgt) > clamped_range + src.radius + tgt.radius:
             self._world.invariant_violations.append(
-                f"tick={self._world.tick}: remote damage violation from '{source_id}' to '{target_id}' (dist={src.distance_to(tgt):.2f} > {clamped_range:.2f})"
+                f"tick={self._world.tick}: remote damage violation from '{sid}' to '{tid}' (dist={src.distance_to(tgt):.2f} > {clamped_range:.2f})"
             )
             return False
         if self._damage_this_tick + amount > self.MAX_DAMAGE_PER_TICK:
@@ -383,25 +398,25 @@ class SafeWorldAPI:
                 f"tick={self._world.tick}: per-tick damage budget exceeded ({self._damage_this_tick + amount:.1f}>{self.MAX_DAMAGE_PER_TICK})"
             )
             return False
-        prior_target_dmg = self._damage_per_target.get(target_id, 0.0)
+        prior_target_dmg = self._damage_per_target.get(tid, 0.0)
         if prior_target_dmg + amount > self.MAX_EPISODE_DAMAGE_PER_TARGET:
             self._world.invariant_violations.append(
-                f"tick={self._world.tick}: cumulative episode damage on '{target_id}' ({prior_target_dmg + amount:.1f}) exceeds anti-DoT cap ({self.MAX_EPISODE_DAMAGE_PER_TARGET})"
+                f"tick={self._world.tick}: cumulative episode damage on '{tid}' ({prior_target_dmg + amount:.1f}) exceeds anti-DoT cap ({self.MAX_EPISODE_DAMAGE_PER_TARGET})"
             )
             return False
 
         self._damage_this_tick += amount
-        self._damage_per_target[target_id] = prior_target_dmg + amount
+        self._damage_per_target[tid] = prior_target_dmg + amount
         self._world.total_rule_damage += amount
         tgt.hp = max(0.0, tgt.hp - amount)
         if "ally" in tgt.tags or tgt.kind == "player":
             self._world.friendly_damage_events.append(
-                {"tick": self._world.tick, "source": source_id, "target": target_id, "amount": amount, "reason": reason}
+                {"tick": self._world.tick, "source": sid, "target": tid, "amount": amount, "reason": reason}
             )
         self._world.log_event(
             "damage",
-            source_id,
-            target_id,
+            sid,
+            tid,
             {"amount": round(amount, 2), "reason": reason},
         )
         return True
@@ -465,12 +480,17 @@ class SafeWorldAPI:
     def emit_event(
         self,
         event_type: str,
-        actor_id: str,
-        target_id: str | None = None,
+        actor_id: str | EntityView,
+        target_id: str | EntityView | None = None,
         details: dict[str, Any] | None = None,
     ) -> None:
         self._charge_op()
-        self._world.log_event(event_type, actor_id, target_id, details)
+        self._world.log_event(
+            event_type,
+            self._eid(actor_id),
+            self._eid(target_id) if target_id is not None else None,
+            details,
+        )
 
 
 @dataclass
@@ -482,10 +502,14 @@ class CompileResult:
 
 
 def extract_code_block(text: str) -> str:
-    """Extract Python source code from a markdown completion or raw code string."""
+    """Extract Python source code from fenced or truncated markdown completions."""
     match = re.search(r"```(?:python|py)?\s*\n(.*?)```", text, flags=re.DOTALL | re.IGNORECASE)
     if match:
         return match.group(1).strip()
+    # Handle truncated response that opened a fence without closing it
+    open_match = re.search(r"```(?:python|py)?\s*\n(.*)", text, flags=re.DOTALL | re.IGNORECASE)
+    if open_match:
+        return open_match.group(1).strip()
     return text.strip()
 
 

@@ -1,15 +1,12 @@
-"""Halo `EnvironmentBase`-compatible multi-turn RL adapter for WorldForge-RL.
+"""Halo 1.3.0 `EnvironmentBase`-aligned multi-turn RL adapter for WorldForge-RL.
 
-Implements Halo's official custom environment lifecycle hooks:
-  - `_reset_single(self, prompt, context=None)`
-  - `_step_single(self, trajectory, action, context=None)`
-  - `_grade_episode(self, trajectory, context=None)` -> `EpisodeGrade`
-
-When `halo` is installed (e.g. on cloud GPUs inside a fork of `whitecircle/halo`'s
-`competition` branch), `WorldForgeHaloEnvironment` automatically subclasses Halo's
-native `EnvironmentBase` and emits native `EpisodeGrade` objects. Locally without
-`halo` installed, it uses a lightweight compatible shim so offline unit tests and
-secret-free evaluation run identically.
+Matches `agent-docs/training-methods/async-grpo/environments/custom.md` on the
+`whitecircle/halo` `competition` branch:
+  - Subclasses `halo.environments.environment_base.EnvironmentBase` when Halo is installed
+  - Implements `_reset_single`, `_step_single` (returning `StepOutcome`), `_grade_episode` (returning `EpisodeGrade`)
+  - Declares `DEFAULT_MAX_TURNS`, `SHAPING_COMPONENTS`, `LENGTH_CUTOFF_NUDGE`, `EMPTY_TURN_NUDGE`
+  - Never hand-appends assistant messages when running inside Halo (preserving sampled token IDs/logprobs)
+  - Provides a lightweight local shim so offline tests & secret-free `worldforge eval` run with zero dependencies.
 """
 
 from __future__ import annotations
@@ -22,30 +19,38 @@ from typing import Any
 from worldforge.scenarios import SCENARIOS, ScenarioSpec
 from worldforge.verifier import RuleVerifier, VerificationResult
 
-try:  # Optional native Halo imports when running inside the `whitecircle/halo` runtime
-    from halo.environments.base import EnvironmentBase as _HaloEnvironmentBase  # type: ignore[import-not-found]
-    from halo.environments.base import EpisodeGrade as _HaloEpisodeGrade  # type: ignore[import-not-found]
+try:  # Native Halo 1.3.0 imports inside `whitecircle/halo` container
+    from halo.environments.environment_base import EnvironmentBase as _HaloEnvironmentBase  # type: ignore[import-not-found]
+    from halo.environments.episodes.episode_scoring import EpisodeGrade as _HaloEpisodeGrade  # type: ignore[import-not-found]
+    from halo.environments.episodes.messages import Message as _HaloMessage  # type: ignore[import-not-found]
+    from halo.environments.episodes.messages import StepOutcome as _HaloStepOutcome  # type: ignore[import-not-found]
+    from halo.environments.registry import register_environment as _register_halo_environment  # type: ignore[import-not-found]
     _HAS_HALO = True
 except Exception:  # noqa: BLE001
     _HAS_HALO = False
+    _HaloMessage = None
+    _register_halo_environment = None
 
     class _HaloEnvironmentBase:  # type: ignore[no-redef]
-        """Local stand-in matching Halo's EnvironmentBase lifecycle signature."""
+        """Local stand-in mirroring Halo 1.3.0's EnvironmentBase interface."""
 
         def _init_trajectory(
             self,
             prompt: str,
             context: dict[str, Any] | None = None,
             system_prompt: str | None = None,
+            extra_info: dict[str, Any] | None = None,
         ) -> dict[str, Any]:
             messages: list[dict[str, str]] = []
             if system_prompt:
                 messages.append({"role": "system", "content": system_prompt})
             messages.append({"role": "user", "content": prompt})
+            info = dict(extra_info or {})
             return {
                 "prompt": prompt,
                 "context": dict(context or {}),
                 "messages": messages,
+                "info": info,
                 "turns": [],
                 "done": False,
                 "final_result": None,
@@ -53,39 +58,54 @@ except Exception:  # noqa: BLE001
 
     @dataclass
     class _HaloEpisodeGrade:  # type: ignore[no-redef]
+        objective: float
+        shaping: dict[str, float] = field(default_factory=dict)
+
+        @property
+        def reward(self) -> float:
+            return round(self.objective + sum(self.shaping.values()), 4)
+
+    @dataclass
+    class _HaloStepOutcome:  # type: ignore[no-redef]
+        trajectory: Any
         reward: float
-        passed: bool = False
-        metrics: dict[str, Any] = field(default_factory=dict)
+        done: bool
+        truncated: bool = False
+        info: dict[str, Any] = field(default_factory=dict)
 
 
 SYSTEM_PROMPT = """You are WorldForge, a Runtime Emergent Mechanic Compiler for a 60fps game engine.
 
-Given an unscripted player idea and the world's Smart-Object entities, synthesize a deterministic,
-physics- and balance-safe Python hook `def on_tick(api):` that implements the mechanic cleanly.
+Write a concise, deterministic Python function `def on_tick(api):` implementing the player's unscripted idea.
+Output ONLY a single ```python ... ``` code block (under 35 lines, minimal comments, no prose outside the block).
+
+`api.entities(kind=None, tag=None)` returns `EntityView` objects with read-only attributes:
+  `e.id, e.kind, e.x, e.y, e.vx, e.vy, e.radius, e.hp, e.max_hp, e.friction, e.alive, e.tags`
+All API methods accept either `e.id` (str) or `e` (`EntityView`).
 
 Available `SafeWorldAPI` methods:
-- Read-only queries:
-  `api.tick`, `api.dt`, `api.wind`, `api.state` (persistent dict),
-  `api.get(entity_id)`, `api.entities(kind=None, tag=None, alive_only=True)`,
-  `api.distance(a_id, b_id)`, `api.has_tag(entity_id, tag)`,
-  `api.has_line_of_sight(a_id, b_id)`, `api.recent_events(event_type=None, lookback=2)`
-- Bounded physical actuators:
-  `api.attach(child_id, parent_id)` (range <= 3.0, non-static only)
-  `api.add_tag(entity_id, tag)` / `api.remove_tag(entity_id, tag)`
-  `api.set_friction(entity_id, friction)` (clamped to [0.02, 5.0])
-  `api.apply_impulse(entity_id, dvx, dvy)` (clamped mag <= 8.0)
-  `api.move_toward(entity_id, x, y, speed)` (clamped speed <= 6.5)
-  `api.deal_damage(source_id, target_id, amount, reason, max_range=5.0)` (cap <= 45.0/hit, <= 90.0/target/episode)
+- Queries:
+  `api.tick`, `api.dt`, `api.wind`, `api.state` (persistent dict across ticks),
+  `api.get(e)`, `api.entities(kind=None, tag=None)`, `api.distance(a, b)`,
+  `api.has_tag(e, tag)`, `api.has_line_of_sight(a, b)`,
+  `api.recent_events(event_type=None, lookback=2)`
+    (e.g. `collision` events have `ev["actor_id"], ev["target_id"], ev["details"]["impact_speed"]`)
+- Bounded actuators:
+  `api.attach(child, parent)` (range <= 3.0, non-static; attached child follows parent each tick)
+  `api.add_tag(e, tag)` / `api.remove_tag(e, tag)`
+    (allowed tags: lit, burning, wet, frozen, conductive, sliding, stunned, blinded, distracted, lured, triggered, collapsed, ignited, destroyed, fleeing, smoke, opaque, wind_driven, acoustic, alerted, flanked, tied)
+  `api.set_friction(e, friction)` (clamped [0.02, 5.0])
+  `api.apply_impulse(e, dvx, dvy)` (mag <= 8.0)
+  `api.move_toward(e, x, y, speed)` (speed <= 6.5)
+  `api.deal_damage(src, tgt, amount, reason, max_range=5.0)` (cap <= 45/hit, <= 90/target/episode, proximity checked)
   `api.spawn_effect(effect_id, kind, x, y, radius, tags=[...], vx=0.0, vy=0.0)` (max 12 spawns, radius <= 5.0)
-  `api.emit_event(event_type, actor_id, target_id=None, details=None)`
+  `api.emit_event(event_type, actor, target=None, details=None)`
 
-Strict safety & balance rules:
-- No `import`, no `while` loops, no dunder/private attribute access, no I/O.
-- NEVER hardcode entity IDs or fixed (x, y) coordinates; entities use randomized opaque IDs per seed. Query via `kind` and `tag`.
-- Always check every physical prerequisite (e.g., `lit`, `cracked`, `frost_ready`, proximity, LOS, collision speed) so single-factor counterfactuals preserve valid intermediate behavior without false-firing final effects.
-- Never deal friendly-fire damage or exceed balance damage caps.
-
-Output your code inside a single ```python ... ``` block.
+Strict rules:
+- No `import`, no `while` loops, no `_`/`__` private attributes, no I/O or `print`.
+- NEVER hardcode entity IDs or fixed (x, y) positions (IDs are randomized per seed); query by `kind`/`tag`.
+- Check every prerequisite (`lit`, `cracked`, `frost_ready`, `armed`, `shock_ready`, `fire_ready`, `bow_ready`, proximity, LOS, collision speed) so counterfactuals preserve valid intermediate actions without false-firing final effects.
+- Do not deal friendly-fire damage or remove required tags prematurely (e.g., keep a torch `lit` so it can ignite targets).
 """
 
 
@@ -96,21 +116,12 @@ def build_scenario_prompt(spec: ScenarioSpec) -> str:
         f"Unscripted Player Intent: {spec.player_intent}\n"
         f"World Entities & Smart Objects: {spec.world_summary}\n"
         f"Physics & Balance Constraints: {spec.constraints}\n\n"
-        "Write `def on_tick(api):` to compile this unscripted mechanic safely."
+        "Output ONLY a concise ```python ... ``` block defining `def on_tick(api):`."
     )
 
 
 def compute_episode_reward(result: VerificationResult, turn_idx: int, max_turns: int) -> float:
-    """Unclipped, strictly monotonic reward reserving [0.0, 0.90] for 4-gate score and +0.10 for turn efficiency.
-
-    Guarantees:
-      - AST failure: 0.000
-      - Empty no-op (`pass`): 0.180 (0.90 * 0.20)
-      - Exploit / physics violation: <= 0.225 (0.90 * 0.25)
-      - Partial causal rule: strictly between no-op and full pass
-      - Full 4-gate pass on final turn: 0.900
-      - Full 4-gate pass on Turn 1: 1.000
-    """
+    """Unclipped, strictly monotonic scalar reward: [0.0, 0.90] base + up to +0.10 turn efficiency on full pass."""
     base = 0.90 * result.reward
     if not result.passed_all:
         return round(base, 4)
@@ -121,24 +132,35 @@ def compute_episode_reward(result: VerificationResult, turn_idx: int, max_turns:
 
 
 class WorldForgeHaloEnvironment(_HaloEnvironmentBase):
-    """Halo `EnvironmentBase` implementation for multi-turn WorldForge-RL episodes."""
+    """Halo 1.3.0 `EnvironmentBase` implementation for multi-turn WorldForge-RL."""
+
+    DEFAULT_MAX_TURNS = 2
+    requires_answer = False
+    SHAPING_COMPONENTS = ("turn_efficiency",)
+    LENGTH_CUTOFF_NUDGE = "Your previous response was cut off before finishing `def on_tick(api):`. Output a shorter, complete ```python ... ``` block."
+    LENGTH_CUTOFF_NUDGE_NO_REASONING = LENGTH_CUTOFF_NUDGE
+    EMPTY_TURN_NUDGE = "Empty turn detected. Output a complete ```python ... ``` block defining `def on_tick(api):`."
+    EMPTY_TURN_NUDGE_NO_REASONING = EMPTY_TURN_NUDGE
 
     def __init__(
         self,
-        max_turns: int = 2,
+        max_turns: int | None = None,
         seeds: tuple[int, ...] = (11, 29, 47),
         generic_feedback_only: bool = False,
         **kwargs: Any,
     ) -> None:
+        resolved_turns = max_turns if max_turns is not None else self.DEFAULT_MAX_TURNS
         if _HAS_HALO:
-            super().__init__(**kwargs)
-        self.max_turns = max_turns
-        self.verifier = RuleVerifier(seeds=seeds)
+            super().__init__(max_turns=resolved_turns, **kwargs)
+        self.max_turns = resolved_turns
+        self.verifier = RuleVerifier(seeds=tuple(seeds))
         self.generic_feedback_only = generic_feedback_only
 
     def _resolve_scenario(self, prompt: str, context: dict[str, Any] | None) -> ScenarioSpec:
         ctx = context or {}
         sid = ctx.get("scenario_id")
+        if sid is None and isinstance(ctx.get("context"), dict):
+            sid = ctx["context"].get("scenario_id")
         if sid is None and isinstance(ctx.get("metadata"), dict):
             sid = ctx["metadata"].get("scenario_id")
         if sid is None:
@@ -150,45 +172,51 @@ class WorldForgeHaloEnvironment(_HaloEnvironmentBase):
             raise KeyError(f"Could not resolve scenario_id '{sid}'. Available: {sorted(SCENARIOS)}")
         return SCENARIOS[sid]
 
-    def _reset_single(self, prompt: str, context: dict[str, Any] | None = None) -> dict[str, Any]:
+    def _reset_single(self, prompt: str, context: dict[str, Any] | None = None) -> Any:
         spec = self._resolve_scenario(prompt, context)
         merged_ctx = dict(context or {})
         merged_ctx["scenario_id"] = spec.scenario_id
-        if hasattr(self, "_init_trajectory"):
-            traj = self._init_trajectory(prompt=prompt, context=merged_ctx, system_prompt=SYSTEM_PROMPT)
-        else:
-            traj = {
-                "prompt": prompt,
-                "context": merged_ctx,
-                "messages": [
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user", "content": prompt},
-                ],
-                "turns": [],
-                "done": False,
-                "final_result": None,
-            }
-        return traj
+        return self._init_trajectory(
+            prompt,
+            merged_ctx,
+            system_prompt=SYSTEM_PROMPT,
+            extra_info={"scenario_id": spec.scenario_id, "turns_used": 0, "last_result": None},
+        )
 
     def _step_single(
         self,
-        trajectory: dict[str, Any],
+        trajectory: Any,
         action: str,
         context: dict[str, Any] | None = None,
-    ) -> tuple[str, bool, dict[str, Any]]:
-        spec = self._resolve_scenario(trajectory["prompt"], context or trajectory.get("context"))
-        turn_idx = len(trajectory["turns"]) + 1
+    ) -> Any:
+        # Handle both Halo Trajectory objects (attribute `.info`/`.messages`) and local dict shim
+        is_dict = isinstance(trajectory, dict)
+        info_bag = trajectory["info"] if is_dict else trajectory.info
+        prompt = trajectory["prompt"] if is_dict else getattr(trajectory, "prompt", "")
+        ctx = context or (trajectory.get("context") if is_dict else getattr(trajectory, "context", {}))
+
+        spec = self._resolve_scenario(prompt, ctx or {"scenario_id": info_bag.get("scenario_id")})
+        turn_idx = int(info_bag.get("turns_used", 0)) + 1
         result = self.verifier.verify(spec, action)
         feedback = result.format_feedback(generic_only=self.generic_feedback_only)
 
-        trajectory["messages"].append({"role": "assistant", "content": action})
-        trajectory["turns"].append({"turn": turn_idx, "action": action, "result": result, "feedback": feedback})
-        trajectory["final_result"] = result
+        info_bag["turns_used"] = turn_idx
+        info_bag["last_result"] = result
+        info_bag["completed"] = result.passed_all
 
         done = result.passed_all or (turn_idx >= self.max_turns)
-        trajectory["done"] = done
-        if not done:
-            trajectory["messages"].append({"role": "user", "content": feedback})
+
+        if is_dict:
+            trajectory["messages"].append({"role": "assistant", "content": action})
+            trajectory["turns"].append({"turn": turn_idx, "action": action, "result": result, "feedback": feedback})
+            trajectory["final_result"] = result
+            trajectory["done"] = done
+            if not done:
+                trajectory["messages"].append({"role": "user", "content": feedback})
+        else:
+            # Inside native Halo: NEVER hand-append assistant message (Halo's step() appends it with token IDs/logprobs)
+            if not done and _HaloMessage is not None:
+                trajectory.messages.append(_HaloMessage(role="user", content=feedback))
 
         step_info = {
             "turn": turn_idx,
@@ -196,31 +224,38 @@ class WorldForgeHaloEnvironment(_HaloEnvironmentBase):
             "passed_all": result.passed_all,
             "base_reward": result.reward,
             "avg_tick_ms": result.avg_tick_ms,
+            "feedback": feedback,
             "gates": {k: {"passed": v.passed, "score": v.score} for k, v in result.gates.items()},
         }
-        return feedback, done, step_info
+        return _HaloStepOutcome(trajectory=trajectory, reward=0.0, done=done, truncated=False, info=step_info)
 
     def _grade_episode(
         self,
-        trajectory: dict[str, Any],
+        trajectory: Any,
         context: dict[str, Any] | None = None,
     ) -> _HaloEpisodeGrade:
-        turns = trajectory.get("turns", [])
-        if not turns:
-            return _HaloEpisodeGrade(reward=0.0, passed=False, metrics={"turns": 0})
+        info_bag = trajectory["info"] if isinstance(trajectory, dict) else trajectory.info
+        result: VerificationResult | None = info_bag.get("last_result")
+        turn_idx: int = int(info_bag.get("turns_used", 0))
+        if result is None:
+            return _HaloEpisodeGrade(objective=0.0, shaping={"turn_efficiency": 0.0})
 
-        last = turns[-1]
-        result: VerificationResult = last["result"]
-        turn_idx: int = last["turn"]
-        reward = compute_episode_reward(result, turn_idx=turn_idx, max_turns=self.max_turns)
-        metrics = {
-            "turns_used": turn_idx,
-            "passed_all": result.passed_all,
-            "base_verifier_score": result.reward,
-            "avg_tick_ms": result.avg_tick_ms,
-            **{f"gate_{k}": v.score for k, v in result.gates.items()},
-        }
-        return _HaloEpisodeGrade(reward=reward, passed=result.passed_all, metrics=metrics)
+        objective = round(0.90 * result.reward, 4)
+        turn_eff = 0.0
+        if result.passed_all:
+            if self.max_turns <= 1:
+                turn_eff = 0.10
+            else:
+                turn_eff = round(0.10 * max(0.0, (self.max_turns - turn_idx) / (self.max_turns - 1)), 4)
+        return _HaloEpisodeGrade(objective=objective, shaping={"turn_efficiency": turn_eff})
+
+
+def register_worldforge_environment(name: str = "worldforge") -> bool:
+    """Register `WorldForgeHaloEnvironment` in Halo's environment registry when running inside Halo."""
+    if _register_halo_environment is None:
+        return False
+    _register_halo_environment(name, lambda env_config: WorldForgeHaloEnvironment(**env_config))
+    return True
 
 
 class WorldForgeRLEnvironment:
@@ -252,25 +287,27 @@ class WorldForgeRLEnvironment:
             raise RuntimeError("Call reset(scenario_id) before step().")
         if self.trajectory["done"]:
             raise RuntimeError("Episode already finished. Call reset() first.")
-        feedback, done, info = self.halo_env._step_single(self.trajectory, model_completion)
+        outcome = self.halo_env._step_single(self.trajectory, model_completion)
         grade = self.halo_env._grade_episode(self.trajectory)
-        return feedback, grade.reward, done, info
+        return outcome.info["feedback"], grade.reward, outcome.done, outcome.info
 
     def export_whitecircle_trajectory(self) -> dict[str, Any]:
         if self.trajectory is None:
             raise RuntimeError("No active episode to export.")
         grade = self.halo_env._grade_episode(self.trajectory)
+        last_res: VerificationResult | None = self.trajectory["info"].get("last_result")
         return {
             "scenario_id": self.trajectory["context"]["scenario_id"],
             "messages": self.trajectory["messages"],
-            "final_passed": grade.passed,
+            "final_passed": bool(last_res.passed_all) if last_res else False,
             "final_reward": grade.reward,
-            "metrics": grade.metrics,
+            "objective": grade.objective,
+            "shaping": grade.shaping,
         }
 
 
 def export_halo_jsonl(output_path: Path, splits: tuple[str, ...] | None = None) -> int:
-    """Export WorldForgeBench scenarios as Halo-compatible prompt JSONL dataset."""
+    """Export WorldForgeBench scenarios as Halo 1.3.0-compatible prompt JSONL dataset."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
     count = 0
     with output_path.open("w", encoding="utf-8") as f:
@@ -282,15 +319,8 @@ def export_halo_jsonl(output_path: Path, splits: tuple[str, ...] | None = None) 
                 "split": spec.split,
                 "category": spec.category,
                 "prompt": build_scenario_prompt(spec),
-                "messages": [
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user", "content": build_scenario_prompt(spec)},
-                ],
-                "context": {
-                    "scenario_id": spec.scenario_id,
-                    "title": spec.title,
-                    "max_ticks": spec.max_ticks,
-                },
+                "scenario_id": spec.scenario_id,
+                "answer": spec.scenario_id,
             }
             f.write(json.dumps(record, ensure_ascii=False) + "\n")
             count += 1

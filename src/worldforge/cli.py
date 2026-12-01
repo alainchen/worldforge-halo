@@ -109,19 +109,23 @@ def cmd_eval(
 
         traj = halo_env._reset_single(f"Scenario ID: {spec.scenario_id}", context={"scenario_id": spec.scenario_id})
         for action in turns[: halo_env.max_turns]:
-            _, done, _ = halo_env._step_single(traj, action)
-            if done:
+            outcome = halo_env._step_single(traj, action)
+            if outcome.done:
                 break
         grade = halo_env._grade_episode(traj)
-        if grade.passed:
+        last_res = traj["info"].get("last_result")
+        passed = bool(last_res.passed_all) if last_res is not None else False
+        if passed:
             pass_count += 1
         rows.append(
             {
                 "scenario_id": spec.scenario_id,
                 "split": spec.split,
-                "passed": grade.passed,
+                "passed": passed,
                 "reward": grade.reward,
-                "metrics": grade.metrics,
+                "objective": grade.objective,
+                "shaping": grade.shaping,
+                "turns_used": traj["info"].get("turns_used", 0),
             }
         )
 

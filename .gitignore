@@ -9,6 +9,7 @@ build/
 .pytest_cache/
 .ruff_cache/
 .env
+.hf_cache/
 outputs/
 replays/*.json
 !replays/.gitkeep
