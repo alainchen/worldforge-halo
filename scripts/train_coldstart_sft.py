@@ -37,7 +37,7 @@ if str(SRC) not in sys.path:
 os.environ.setdefault("HF_HOME", str(ROOT / ".hf_cache"))
 
 import torch
-from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
+from peft import LoraConfig, get_peft_model
 from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig, get_cosine_schedule_with_warmup
 
 from worldforge.halo_env import WorldForgeHaloEnvironment, build_scenario_prompt
@@ -210,7 +210,7 @@ def main() -> int:
     parser.add_argument("--epochs", type=int, default=3)
     parser.add_argument("--lr", type=float, default=1.5e-4)
     parser.add_argument("--grad-accum", type=int, default=4)
-    parser.add_argument("--max-length", type=int, default=2048)
+    parser.add_argument("--max-length", type=int, default=2560)
     parser.add_argument("--lora-r", type=int, default=16)
     parser.add_argument("--lora-alpha", type=int, default=32)
     parser.add_argument("--seed", type=int, default=42)
@@ -227,10 +227,12 @@ def main() -> int:
 
     random.seed(args.seed)
     torch.manual_seed(args.seed)
-    use_bf16 = torch.cuda.is_bf16_supported()
+    sm_major, sm_minor = torch.cuda.get_device_capability(0)
+    # Only enable bf16 on Ampere+ (SM >= 8.0); T4 (SM 7.5) uses fast native fp16 Tensor Cores
+    use_bf16 = (sm_major >= 8) and torch.cuda.is_bf16_supported()
     compute_dtype = torch.bfloat16 if use_bf16 else torch.float16
     print(
-        f"GPU: {torch.cuda.get_device_name(0)} | bf16={use_bf16} | 4bit={args.load_in_4bit} | model={args.model}",
+        f"GPU: {torch.cuda.get_device_name(0)} (SM {sm_major}.{sm_minor}) | bf16={use_bf16} | 4bit={args.load_in_4bit} | model={args.model}",
         flush=True,
     )
 
@@ -253,9 +255,14 @@ def main() -> int:
         base_model = AutoModelForCausalLM.from_pretrained(
             args.model,
             quantization_config=bnb_cfg,
+            torch_dtype=compute_dtype,
             device_map={"": 0},
         )
-        base_model = prepare_model_for_kbit_training(base_model, use_gradient_checkpointing=True)
+        # Lightweight k-bit prep without upcasting the 2.1 GB lm_head/embed_tokens to fp32 on 15GB T4
+        for param in base_model.parameters():
+            param.requires_grad = False
+        base_model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        base_model.enable_input_require_grads()
     else:
         base_model = AutoModelForCausalLM.from_pretrained(
             args.model,
@@ -275,6 +282,10 @@ def main() -> int:
         target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
     )
     model = get_peft_model(base_model, lora_cfg)
+    # Keep trainable LoRA weights (~160 MB) in fp32 for stable fp16 GradScaler unscaling on T4
+    for p in model.parameters():
+        if p.requires_grad and p.dtype != torch.float32:
+            p.data = p.data.to(torch.float32)
     model.print_trainable_parameters()
 
     # Optional: Paired Base Dev Evaluation BEFORE training (adapter disabled -> exact same weights!)
