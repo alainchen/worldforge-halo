@@ -1,0 +1,58 @@
+# WorldForge-RL — Halo Async Multi-Turn Environmental GRPO Config (Template)
+# Launch on cloud GPUs (Modal / AWS / HF) with:
+#   halo launch grpo/environmental configs/halo_grpo_muse_glimmer.yaml
+#
+# Note: Per Halo docs (`halo/agent-docs/training-methods/README.md`), the GRPO
+# family currently operates in text-only mode. Setting `text_only_model: true`
+# keeps Muse Glimmer 30B lightweight and fast during multi-turn code/simulator RL.
+
+model:
+  model_name_or_path: "meta/Muse-Glimmer-30B"  # Replace with exact HF repo ID from track rules
+  text_only_model: true
+  use_lora: true
+  lora_r: 32
+  lora_alpha: 64
+  lora_target_modules: "all-linear"
+
+dataset:
+  train_path: "data/worldforge_bench.jsonl"
+  max_prompt_length: 2048
+  max_completion_length: 1024
+
+environment:
+  # Register or pass `environment_cls=WorldForgeRLEnvironment` from `worldforge.halo_env`
+  environment_type: "custom"
+  environment_cls: "worldforge.halo_env:WorldForgeRLEnvironment"
+  max_turns: 4
+  seeds: [11, 29, 47]
+
+rollout:
+  backend: "vllm"
+  num_generations: 8
+  temperature: 0.8
+  top_p: 0.95
+  # Optional speculative decoding on Muse Glimmer via vLLM DFlash path:
+  # speculative_decoding: "dflash"
+
+rewards:
+  # Multi-term composite reward:
+  #   1. Deterministic 4-gate headless simulator verifier (AST + Physics + Multi-Seed Causality + Anti-Exploit)
+  #   2. White Circle API trajectory policy grader (penalizes lazy hacks & ignoring simulator diagnostics)
+  terms:
+    - name: "worldforge_4gate_verifier"
+      weight: 0.80
+    - name: "whitecircle_trajectory_policy"
+      weight: 0.20
+      policy_id: "${WHITECIRCLE_POLICY_ID}"
+
+training:
+  algorithm: "grpo"
+  use_maxrl: true
+  learning_rate: 1.0e-5
+  per_device_train_batch_size: 2
+  gradient_accumulation_steps: 4
+  num_train_epochs: 3
+  bf16: true
+  logging_steps: 1
+  save_steps: 25
+  output_dir: "outputs/worldforge-muse-glimmer-grpo"
