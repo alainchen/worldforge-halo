@@ -24,8 +24,11 @@ from worldforge.halo_env import WorldForgeHaloEnvironment, build_scenario_prompt
 from worldforge.scenarios import SCENARIOS
 
 
-def load_model(model_id: str, load_in_4bit: bool):
-    print(f"Loading tokenizer & model: {model_id} (4bit={load_in_4bit}, HF_HOME={os.environ['HF_HOME']})", flush=True)
+def load_model(model_id: str, load_in_4bit: bool, adapter_path: str | None = None):
+    print(
+        f"Loading tokenizer & model: {model_id} (4bit={load_in_4bit}, adapter={adapter_path}, HF_HOME={os.environ['HF_HOME']})",
+        flush=True,
+    )
     tokenizer = AutoTokenizer.from_pretrained(model_id)
     tokenizer.padding_side = "left"
     if tokenizer.pad_token_id is None:
@@ -51,6 +54,10 @@ def load_model(model_id: str, load_in_4bit: bool):
             torch_dtype=dtype,
             device_map={"": 0},
         )
+    if adapter_path:
+        from peft import PeftModel
+
+        model = PeftModel.from_pretrained(model, adapter_path)
     model.eval()
     vram_gb = torch.cuda.memory_allocated() / 1e9
     print(f"Loaded on {model.device} ({torch.cuda.get_device_name(0)}) | VRAM: {vram_gb:.2f} GB", flush=True)
@@ -79,6 +86,7 @@ def generate_batch(tokenizer, model, messages_list: list[list[dict[str, str]]], 
 def run_mode(
     tokenizer,
     model,
+    split: str,
     group_size: int,
     max_new_tokens: int,
     temperature: float,
@@ -90,7 +98,11 @@ def run_mode(
     total_t2_fix = 0
     total_samples = 0
 
-    for sid, spec in SCENARIOS.items():
+    target_specs = [
+        (sid, spec) for sid, spec in SCENARIOS.items() if split == "all" or spec.split == split
+    ]
+
+    for sid, spec in target_specs:
         prompt = build_scenario_prompt(spec)
         trajs = [env._reset_single(prompt, context={"scenario_id": sid}) for _ in range(group_size)]
 
@@ -156,6 +168,8 @@ def run_mode(
 def main() -> int:
     parser = argparse.ArgumentParser(description="Local GPU 2-turn rollout & Q2 ablation runner")
     parser.add_argument("--model", default="Qwen/Qwen2.5-Coder-7B-Instruct")
+    parser.add_argument("--adapter", default=None, help="Optional LoRA adapter directory (for SFT / GRPO eval)")
+    parser.add_argument("--split", choices=["dev", "train", "test", "all"], default="dev")
     parser.add_argument("--group-size", type=int, default=4)
     parser.add_argument("--max-new-tokens", type=int, default=512)
     parser.add_argument("--temperature", type=float, default=0.8)
@@ -168,16 +182,16 @@ def main() -> int:
         print("ERROR: CUDA GPU not available in this Python environment.", file=sys.stderr)
         return 1
 
-    tokenizer, model = load_model(args.model, load_in_4bit=args.load_in_4bit)
+    tokenizer, model = load_model(args.model, load_in_4bit=args.load_in_4bit, adapter_path=args.adapter)
 
-    print("\n=== Mode A: Specific Simulator Diagnostics ===", flush=True)
+    print(f"\n=== Mode A: Specific Simulator Diagnostics (split={args.split}) ===", flush=True)
     diag_records = run_mode(
-        tokenizer, model, args.group_size, args.max_new_tokens, args.temperature, generic_feedback_only=False
+        tokenizer, model, args.split, args.group_size, args.max_new_tokens, args.temperature, generic_feedback_only=False
     )
 
-    print("\n=== Mode B: Generic Retry Ablation (Q2) ===", flush=True)
+    print(f"\n=== Mode B: Generic Retry Ablation (Q2, split={args.split}) ===", flush=True)
     generic_records = run_mode(
-        tokenizer, model, args.group_size, args.max_new_tokens, args.temperature, generic_feedback_only=True
+        tokenizer, model, args.split, args.group_size, args.max_new_tokens, args.temperature, generic_feedback_only=True
     )
 
     out_path = Path(args.output)

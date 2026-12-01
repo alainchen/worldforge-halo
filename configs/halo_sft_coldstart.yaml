@@ -1,0 +1,67 @@
+# Halo 1.3.0 Cold-Start SFT LoRA Recipe — WorldForge-RL (Stage 1 before Async GRPO)
+#
+# Matches `whitecircle/halo` (`competition` branch) `agent-docs/training-methods/sft.md`
+# and `DistributedSFTTrainer` (`scripts/training/sft.py`).
+#
+# Key design choice:
+#   - `train_on_completions_only: true` + `train_on_last_assistant_only: true`
+#     masks loss on defective Turn-1 drafts and verifier diagnostics so gradients ONLY
+#     reinforce final verifier-passing rules and Turn-2 repair completions.
+#   - Trained STRICTLY on `data/worldforge_sft_train.jsonl` (18 train scenarios only;
+#     zero overlap with 6 unseen Dev and 8 Sealed Test scenarios).
+#
+# Launch inside Halo 1.3.0 container (single GPU or multi-GPU):
+#   halo launch sft configs/halo_sft_coldstart.yaml
+
+# --- Model (switch to track-specific checkpoint: gpt-oss-20b / gemma4-26b-a4b / Qwen3-4B) ---
+model_name_or_path: Qwen/Qwen3-4B-Instruct-2507
+
+# --- Dataset (Train-only, zero Dev/Test leakage) ---
+dataset:
+  - data/worldforge_sft_train.jsonl
+conversation_field: messages
+test_size: 0.05
+
+# --- Completion-Only Last-Turn Loss Masking ---
+train_on_completions_only: true
+train_on_last_assistant_only: true
+assistant_message_template: "<|im_start|>assistant\n"
+
+# --- LoRA ---
+use_peft: true
+lora_r: 32
+lora_alpha: 64
+lora_target_modules:
+  - q_proj
+  - k_proj
+  - v_proj
+  - o_proj
+  - gate_proj
+  - up_proj
+  - down_proj
+
+# --- Training ---
+per_device_train_batch_size: 2
+per_device_eval_batch_size: 2
+gradient_accumulation_steps: 4
+num_train_epochs: 3.0
+learning_rate: 1.0e-04
+lr_scheduler_type: cosine
+warmup_steps: 0.08
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+
+# --- Sequence Length ---
+max_length: 2048
+packing: false
+
+# --- Output & Logging ---
+output_dir: checkpoints/worldforge_sft_coldstart
+eval_strategy: epoch
+save_strategy: epoch
+save_total_limit: 2
+save_only_model: true
+logging_steps: 1
+logging_first_step: true
+report_to: none

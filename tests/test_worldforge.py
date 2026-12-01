@@ -221,6 +221,31 @@ def on_tick(api):
             first = json.loads(out.read_text(encoding="utf-8").splitlines()[0])
             self.assertEqual(first["split"], "train")
 
+    def test_coldstart_sft_dataset_zero_leakage_and_verified(self) -> None:
+        import importlib.util
+
+        script_path = Path(__file__).resolve().parents[1] / "scripts" / "build_sft_dataset.py"
+        spec_loader = importlib.util.spec_from_file_location("build_sft_dataset", script_path)
+        assert spec_loader and spec_loader.loader
+        mod = importlib.util.module_from_spec(spec_loader)
+        spec_loader.loader.exec_module(mod)
+
+        rows = mod.build_train_sft_rows()
+        self.assertEqual(len(rows), 90)  # 18 train scenarios x 5 verified trajectories
+        non_train_ids = {sid for sid, sp in SCENARIOS.items() if sp.split != "train"}
+        for row in rows:
+            self.assertEqual(row["split"], "train")
+            self.assertNotIn(row["scenario_id"], non_train_ids)
+            msgs = row["messages"]
+            self.assertEqual(msgs[0]["role"], "system")
+            self.assertEqual(msgs[-1]["role"], "assistant")
+            if row["trajectory_type"].startswith("turn2_"):
+                self.assertEqual(len(msgs), 5)
+                self.assertIn("[WorldForge Verifier", msgs[3]["content"])
+                if row["trajectory_type"] == "turn2_repair_index_traceback":
+                    self.assertIn("line 2", msgs[3]["content"])
+                    self.assertIn("IndexError", msgs[3]["content"])
+
 
 if __name__ == "__main__":
     unittest.main()
