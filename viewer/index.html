@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>WorldForge-RL — Living-World Order-2 Ripple Comparison Viewer</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; padding: 20px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      background: #0d1117; color: #e6edf3;
+    }
+    h1 { margin: 0 0 6px; font-size: 20px; color: #f0f6fc; }
+    .sub { color: #8b949e; font-size: 13px; margin-bottom: 16px; max-width: 1100px; line-height: 1.5; }
+    .controls { display: flex; gap: 12px; align-items: center; margin-bottom: 16px; flex-wrap: wrap; }
+    button {
+      background: #238636; color: #fff; border: 0; padding: 8px 14px; border-radius: 6px;
+      cursor: pointer; font-family: inherit; font-weight: 600;
+    }
+    button.sec { background: #30363d; }
+    input[type="range"] { width: 280px; }
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; max-width: 1220px; }
+    .card { background: #161b22; border: 1px solid #30363d; border-radius: 10px; padding: 14px; }
+    .hdr { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; gap: 8px; }
+    .badge { padding: 3px 8px; border-radius: 999px; font-size: 12px; font-weight: 700; }
+    .pass { background: #1f6feb33; color: #58a6ff; border: 1px solid #1f6feb; }
+    .fail { background: #f8514922; color: #ff7b72; border: 1px solid #f85149; }
+    canvas { width: 100%; height: auto; border-radius: 8px; background: #0b0f14; border: 1px solid #21262d; display: block; }
+    .events { margin-top: 10px; font-size: 11px; color: #9ecbff; background: #0d1117; padding: 8px; border-radius: 6px; height: 92px; overflow-y: auto; white-space: pre-wrap; }
+    .legend { display: flex; gap: 16px; font-size: 12px; color: #8b949e; margin-bottom: 12px; flex-wrap: wrap; }
+    .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 5px; vertical-align: middle; }
+  </style>
+</head>
+<body>
+  <h1 id="title">WorldForge-RL Replay Viewer</h1>
+  <div class="sub" id="intent">Loading replay data...</div>
+
+  <div class="legend">
+    <span><i class="dot" style="background:#58a6ff"></i>Player (frost_ready)</span>
+    <span><i class="dot" style="background:#f85149"></i>Charging Brute</span>
+    <span><i class="dot" style="background:#8b949e"></i>Cracked Pillar / Rubble</span>
+    <span><i class="dot" style="background:#d29922"></i>Autonomous Scavenger (Order-2 Ecology!)</span>
+    <span><i class="dot" style="background:#3fb950"></i>East Bank Food Cache</span>
+    <span><i class="dot" style="background:#1f6feb"></i>River Water -> <i class="dot" style="background:#79c0ff"></i>Walkable Ice</span>
+  </div>
+
+  <div class="controls">
+    <button id="playBtn">Play / Pause</button>
+    <button id="resetBtn" class="sec">Reset</button>
+    <input id="scrubber" type="range" min="0" max="65" value="0" />
+    <span id="tickLabel">Tick: 0 / 65</span>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <div class="hdr">
+        <strong id="leftLabel">Left</strong>
+        <span id="leftBadge" class="badge fail">FAIL</span>
+      </div>
+      <canvas id="leftCanvas" width="540" height="540"></canvas>
+      <div id="leftEvents" class="events"></div>
+    </div>
+    <div class="card">
+      <div class="hdr">
+        <strong id="rightLabel">Right</strong>
+        <span id="rightBadge" class="badge pass">PASS</span>
+      </div>
+      <canvas id="rightCanvas" width="540" height="540"></canvas>
+      <div id="rightEvents" class="events"></div>
+    </div>
+  </div>
+
+  <script src="s07_comparison.js"></script>
+  <script>
+    const data = window.WORLDFORGE_REPLAY;
+    if (!data) {
+      document.getElementById("intent").textContent = "Run `python -m worldforge.cli export-replay --scenario S07_living_river_ripple --output viewer/s07_comparison.js` first.";
+    } else {
+      document.getElementById("title").textContent = `WorldForge-RL — ${data.title}`;
+      document.getElementById("intent").textContent = `Player Intent: ${data.player_intent}`;
+      document.getElementById("leftLabel").textContent = data.left.label;
+      document.getElementById("rightLabel").textContent = data.right.label;
+
+      const lb = document.getElementById("leftBadge");
+      lb.textContent = `${data.left.passed_all ? "PASS" : "FAIL"} (${data.left.reward.toFixed(2)})`;
+      lb.className = "badge " + (data.left.passed_all ? "pass" : "fail");
+
+      const rb = document.getElementById("rightBadge");
+      rb.textContent = `${data.right.passed_all ? "PASS" : "FAIL"} (${data.right.reward.toFixed(2)})`;
+      rb.className = "badge " + (data.right.passed_all ? "pass" : "fail");
+
+      const maxFrames = Math.max(data.left.frames.length, data.right.frames.length);
+      const scrubber = document.getElementById("scrubber");
+      scrubber.max = Math.max(0, maxFrames - 1);
+
+      const COLORS = {
+        player: "#58a6ff",
+        brute: "#f85149",
+        pillar: "#8b949e",
+        rubble: "#6e7681",
+        scavenger: "#d29922",
+        food_cache: "#3fb950",
+        goblin: "#f0883e",
+        oil_barrel: "#da3633",
+        torch: "#ffa657",
+      };
+
+      function drawSide(canvasId, eventsId, frames, frameIdx) {
+        const canvas = document.getElementById(canvasId);
+        const ctx = canvas.getContext("2d");
+        const f = frames[Math.min(frameIdx, frames.length - 1)];
+        const W = canvas.width, H = canvas.height;
+        const sx = W / (f.width || 20), sy = H / (f.height || 20);
+
+        ctx.clearRect(0, 0, W, H);
+
+        // Subtle arena grid
+        ctx.strokeStyle = "#1c2128";
+        ctx.lineWidth = 1;
+        for (let g = 0; g <= 20; g += 2) {
+          ctx.beginPath(); ctx.moveTo(g * sx, 0); ctx.lineTo(g * sx, H); ctx.stroke();
+          ctx.beginPath(); ctx.moveTo(0, g * sy); ctx.lineTo(W, g * sy); ctx.stroke();
+        }
+
+        // Draw shared world zones
+        for (const z of (f.zones || [])) {
+          const isIce = z.tags.includes("walkable_ice") || z.tags.includes("frozen");
+          ctx.fillStyle = isIce ? "rgba(121, 192, 255, 0.32)" : "rgba(31, 111, 235, 0.35)";
+          ctx.fillRect(z.x_min * sx, z.y_min * sy, (z.x_max - z.x_min) * sx, (z.y_max - z.y_min) * sy);
+          ctx.strokeStyle = isIce ? "#79c0ff" : "#388bfd";
+          ctx.lineWidth = 2;
+          ctx.strokeRect(z.x_min * sx, z.y_min * sy, (z.x_max - z.x_min) * sx, (z.y_max - z.y_min) * sy);
+          ctx.fillStyle = isIce ? "#a5d6ff" : "#58a6ff";
+          ctx.font = "bold 12px monospace";
+          ctx.fillText(isIce ? "WALKABLE ICE" : "IMPASSABLE WATER", z.x_min * sx + 6, 20);
+        }
+
+        // Draw entities
+        for (const e of f.entities) {
+          const cx = e.x * sx, cy = e.y * sy, r = Math.max(6, e.radius * sx);
+          ctx.save();
+          ctx.globalAlpha = e.alive ? 1.0 : 0.30;
+          ctx.fillStyle = COLORS[e.kind] || "#c9d1d9";
+          ctx.beginPath();
+          ctx.arc(cx, cy, r, 0, Math.PI * 2);
+          ctx.fill();
+
+          if (e.tags.includes("sliding") || e.tags.includes("crossed_ice") || e.tags.includes("reached_goal")) {
+            ctx.strokeStyle = "#ffffff";
+            ctx.lineWidth = 2.5;
+            ctx.stroke();
+          }
+
+          ctx.fillStyle = "#f0f6fc";
+          ctx.font = "11px monospace";
+          const label = `${e.kind}${e.hp < e.max_hp ? ` (${Math.round(e.hp)})` : ""}`;
+          ctx.fillText(label, cx - r, cy - r - 5);
+          if (e.kind === "scavenger") {
+            const st = e.tags.includes("reached_goal") ? "REACHED CAMP!" : (e.tags.includes("crossed_ice") ? "CROSSING ICE!" : "stranded");
+            ctx.fillStyle = e.tags.includes("crossed_ice") ? "#3fb950" : "#f85149";
+            ctx.fillText(st, cx - r, cy + r + 13);
+          }
+          ctx.restore();
+        }
+
+        // Event log up to current frame
+        const log = [];
+        for (let i = 0; i <= Math.min(frameIdx, frames.length - 1); i++) {
+          for (const ev of frames[i].events) {
+            if (ev.event_type !== "tag_added" || ["sliding", "collapsed", "ignited"].includes(ev.details?.tag)) {
+              log.push(`[t=${ev.tick}] ${ev.event_type}: ${ev.actor_id}${ev.target_id ? " -> " + ev.target_id : ""} ${JSON.stringify(ev.details || {})}`);
+            }
+          }
+        }
+        const box = document.getElementById(eventsId);
+        box.textContent = log.slice(-8).join("\n") || "(waiting for events...)";
+      }
+
+      let cur = 0, playing = true;
+      function render() {
+        document.getElementById("tickLabel").textContent = `Tick: ${cur} / ${maxFrames - 1}`;
+        scrubber.value = cur;
+        drawSide("leftCanvas", "leftEvents", data.left.frames, cur);
+        drawSide("rightCanvas", "rightEvents", data.right.frames, cur);
+      }
+
+      setInterval(() => {
+        if (!playing) return;
+        cur = (cur + 1) % maxFrames;
+        render();
+      }, 110);
+
+      document.getElementById("playBtn").onclick = () => { playing = !playing; };
+      document.getElementById("resetBtn").onclick = () => { cur = 0; render(); };
+      scrubber.oninput = (e) => { playing = false; cur = parseInt(e.target.value, 10); render(); };
+      render();
+    }
+  </script>
+</body>
+</html>

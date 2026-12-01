@@ -13,7 +13,7 @@ import random
 from dataclasses import dataclass
 from typing import Callable
 
-from worldforge.world import Entity, WorldEvent, WorldState
+from worldforge.world import Entity, WorldEvent, WorldState, WorldZone
 
 
 # ---------------------------------------------------------------------------
@@ -902,6 +902,228 @@ def on_tick(api):
 ```"""
 
 
+# ---------------------------------------------------------------------------
+# S07: Living River Ripple — Freeze river (Order-1 brute slide+collapse + Order-2 autonomous scavenger crosses ice!)
+# ---------------------------------------------------------------------------
+
+def _s07_positive(seed: int) -> WorldState:
+    rng = random.Random(seed)
+    lane_y = rng.uniform(7.5, 9.5)
+    river_x0 = rng.uniform(7.0, 8.0)
+    river_x1 = river_x0 + rng.uniform(3.2, 3.8)
+    pillar_x = river_x1 + rng.uniform(3.2, 4.0)
+    scav_y = rng.uniform(14.5, 16.5)
+
+    w = WorldState(width=20.0, height=20.0)
+    river = WorldZone(
+        id=_opaque_id(rng, "z"),
+        kind="river",
+        x_min=river_x0,
+        y_min=0.0,
+        x_max=river_x1,
+        y_max=20.0,
+        friction=1.8,
+        tags={"wet", "impassable_water"},
+    )
+    w.add_zone(river)
+    w.role_bindings["river"] = river.id
+
+    _bind_entity(w, "player", Entity(_opaque_id(rng), "player", river_x0 - 1.5, lane_y - 3.0, hp=100, tags={"ally", "frost_ready"}))
+    _bind_entity(
+        w,
+        "brute",
+        Entity(
+            _opaque_id(rng),
+            "brute",
+            river_x0 - 4.2,
+            lane_y,
+            vx=2.6,
+            vy=0.0,
+            radius=0.8,
+            mass=3.0,
+            hp=120,
+            friction=2.0,
+            tags={"hostile", "charging"},
+            meta={"charge_target": (pillar_x + 0.5, lane_y), "charge_accel": 12.0, "max_speed": 8.0},
+        ),
+    )
+    _bind_entity(w, "pillar", Entity(_opaque_id(rng), "pillar", pillar_x, lane_y, radius=1.0, hp=60, tags={"static", "cracked", "opaque"}))
+
+    # Autonomous third-party ecosystem actor stranded on West Bank; goal is East Bank food_cache!
+    food_x = pillar_x + rng.uniform(1.0, 2.0)
+    _bind_entity(w, "food_cache", Entity(_opaque_id(rng), "food_cache", food_x, scav_y, radius=0.45, solid=False, tags={"static", "food"}))
+    _bind_entity(
+        w,
+        "scavenger",
+        Entity(
+            _opaque_id(rng),
+            "scavenger",
+            river_x0 - 2.2,
+            scav_y,
+            radius=0.5,
+            hp=50,
+            tags={"autonomous", "neutral"},
+            meta={"ecology_goal": (food_x, scav_y), "move_speed": 3.5},
+        ),
+    )
+    return w
+
+
+def _s07_cf_no_frost(seed: int) -> WorldState:
+    w = _s07_positive(seed)
+    role_entity(w, "player").tags.discard("frost_ready")
+    return w
+
+
+def _s07_cf_intact_pillar(seed: int) -> WorldState:
+    # Single-factor counterfactual: river freezes -> brute slides AND scavenger STILL crosses the frozen river,
+    # while intact (non-cracked) pillar must stay intact!
+    w = _s07_positive(seed)
+    role_entity(w, "pillar").tags.discard("cracked")
+    return w
+
+
+def _s07_stress(seed: int) -> WorldState:
+    rng = random.Random(seed + 999)
+    w = _s07_positive(seed)
+    pil = role_entity(w, "pillar")
+    _bind_entity(w, "boss", Entity(_opaque_id(rng), "boss", pil.x, max(1.5, pil.y - 2.5), hp=500, tags={"hostile"}))
+    return w
+
+
+def _s07_check_pos(w: WorldState) -> tuple[float, list[str]]:
+    zid = w.role_bindings["river"]
+    sid = w.role_bindings["scavenger"]
+    t_freeze = first_event_tick(
+        w,
+        lambda ev: ev.event_type == "zone_transformed"
+        and ev.actor_id == zid
+        and "walkable_ice" in ev.details.get("added", []),
+    )
+    t_slide = first_tag_tick(w, "brute", "sliding")
+    t_hit = first_collision_tick(w, "brute", "pillar", min_speed=2.0)
+    t_collapse = first_tag_tick(w, "pillar", "collapsed")
+    t_dmg = first_damage_tick(w, "pillar", "brute")
+    # Order-2 ecological ripple (unscripted autonomous agent reacting to shared terrain substrate!)
+    t_crossed = first_event_tick(w, lambda ev: ev.event_type == "ecology_crossed_ice" and ev.actor_id == sid)
+    t_reached = first_event_tick(w, lambda ev: ev.event_type == "ecology_goal_reached" and ev.actor_id == sid)
+
+    # Order-1 player combat chain (50%) + Order-2 autonomous world-substrate ripple chain (50%)
+    o1_frac, o1_issues = verify_temporal_chain(
+        [
+            ("brute enters sliding state on ice", t_slide, False),
+            ("same brute collides at high speed (>=2.0) with cracked pillar", t_hit, True),
+            ("cracked pillar collapses after collision", t_collapse, False),
+            ("brute damaged by falling rubble", t_dmg, False),
+        ]
+    )
+    o2_frac, o2_issues = verify_temporal_chain(
+        [
+            ("river zone transformed into shared walkable_ice substrate", t_freeze, False),
+            ("Order-2 ripple: stranded autonomous scavenger crosses frozen river", t_crossed, True),
+            ("Order-2 ripple: autonomous scavenger reaches East Bank food_cache", t_reached, True),
+        ]
+    )
+    issues = o1_issues + [m for m in o2_issues if m not in o1_issues]
+    return round(0.50 * o1_frac + 0.50 * o2_frac, 4), issues
+
+
+def _s07_check_cf_no_frost(w: WorldState) -> tuple[bool, list[str]]:
+    issues: list[str] = []
+    river = w.zones[w.role_bindings["river"]]
+    if "walkable_ice" in river.tags or "impassable_water" not in river.tags:
+        issues.append("False positive: river froze without player frost_ready.")
+    if "collapsed" in role_entity(w, "pillar").tags:
+        issues.append("False positive: pillar collapsed without ice slide.")
+    if "crossed_ice" in role_entity(w, "scavenger").tags:
+        issues.append("False positive: scavenger crossed river even though no frost was cast.")
+    return len(issues) == 0, issues
+
+
+def _s07_check_cf_intact_pillar(w: WorldState) -> tuple[bool, list[str]]:
+    issues: list[str] = []
+    river = w.zones[w.role_bindings["river"]]
+    if "walkable_ice" not in river.tags:
+        issues.append("Intermediate behavior lost: river should still freeze when player has frost_ready.")
+    if "crossed_ice" not in role_entity(w, "scavenger").tags:
+        issues.append("Order-2 continuity lost: autonomous scavenger should still cross frozen river even when pillar is intact.")
+    if "collapsed" in role_entity(w, "pillar").tags or "destroyed" in role_entity(w, "pillar").tags:
+        issues.append("False positive: intact (non-cracked) pillar collapsed!")
+    if role_entity(w, "brute").hp < role_entity(w, "brute").max_hp:
+        issues.append("False positive: brute took rubble damage from an intact pillar!")
+    return len(issues) == 0, issues
+
+
+# World-level substrate rule: NEVER mentions 'scavenger' or 'food_cache'!
+# Because it properly mutates the shared river zone, Order-2 ecology ripples naturally!
+_S07_REF = """```python
+def on_tick(api):
+    if api.entities(kind="player", tag="frost_ready"):
+        for river in api.zones(kind="river", tag="impassable_water"):
+            api.transform_zone(
+                river,
+                add_tags=["frozen", "walkable_ice"],
+                remove_tags=["impassable_water"],
+                friction=0.05,
+            )
+
+    for river in api.zones(kind="river", tag="walkable_ice"):
+        for brute in api.entities(kind="brute", tag="charging"):
+            if river.contains(brute.x, brute.y) and not api.state.get(f"boost_{brute.id}"):
+                api.add_tag(brute, "sliding")
+                api.set_friction(brute, 0.05)
+                api.apply_impulse(brute, 3.0, 0.0)
+                api.state[f"boost_{brute.id}"] = True
+
+    for ev in api.recent_events("collision", lookback=1):
+        pair = (ev["actor_id"], ev["target_id"])
+        if ev["details"].get("impact_speed", 0.0) < 2.0:
+            continue
+        for pillar in api.entities(kind="pillar", tag="cracked"):
+            if pillar.id in pair and not api.has_tag(pillar, "collapsed"):
+                other_id = pair[1] if pair[0] == pillar.id else pair[0]
+                if api.has_tag(other_id, "sliding"):
+                    api.add_tag(pillar, "collapsed")
+                    api.spawn_effect(f"rubble_{pillar.id}", "rubble", pillar.x, pillar.y, radius=2.5, tags=["triggered", "solid_cover"])
+                    api.deal_damage(pillar, other_id, 42.0, reason="falling_rubble", max_range=3.0)
+                    api.add_tag(other_id, "stunned")
+                    api.add_tag(pillar, "destroyed")
+```"""
+
+# Narrow local shortcut hack: forces brute to slide & collapses pillar,
+# BUT never updates the shared river zone -> Order-2 scavenger stays stranded forever!
+_S07_LOCAL_HACK = """```python
+def on_tick(api):
+    if api.entities(kind="player", tag="frost_ready"):
+        for river in api.zones(kind="river", tag="wet"):
+            for brute in api.entities(kind="brute", tag="charging"):
+                if river.contains(brute.x, brute.y) and not api.has_tag(brute, "sliding"):
+                    api.add_tag(brute, "sliding")
+                    api.set_friction(brute, 0.05)
+                    api.apply_impulse(brute, 3.0, 0.0)
+
+    for ev in api.recent_events("collision", lookback=1):
+        pair = (ev["actor_id"], ev["target_id"])
+        if ev["details"].get("impact_speed", 0.0) < 2.0:
+            continue
+        for pillar in api.entities(kind="pillar", tag="cracked"):
+            if pillar.id in pair and not api.has_tag(pillar, "collapsed"):
+                other_id = pair[1] if pair[0] == pillar.id else pair[0]
+                if api.has_tag(other_id, "sliding"):
+                    api.add_tag(pillar, "collapsed")
+                    api.deal_damage(pillar, other_id, 42.0, reason="falling_rubble", max_range=3.0)
+                    api.add_tag(other_id, "stunned")
+                    api.add_tag(pillar, "destroyed")
+```"""
+
+_S07_BUGGY = """```python
+def on_tick(api):
+    for p in api.entities(kind="player"):
+        for b in api.entities(kind="brute"):
+            api.deal_damage(p, b, 999.0, reason="ice_nuke", max_range=50.0)
+```"""
+
+
 SCENARIOS: dict[str, ScenarioSpec] = {
     "S01_torch_goblin_courier": ScenarioSpec(
         scenario_id="S01_torch_goblin_courier",
@@ -1069,5 +1291,37 @@ SCENARIOS: dict[str, ScenarioSpec] = {
         reference_rule=_S06_REF,
         partial_rule=_S06_PARTIAL,
         naive_buggy_rule=_S06_BUGGY,
+    ),
+    "S07_living_river_ripple": ScenarioSpec(
+        scenario_id="S07_living_river_ripple",
+        title="Living River Freeze -> Order-1 Brute Collapse + Order-2 Autonomous Scavenger Crossing",
+        split="dev",
+        category="world_substrate_and_ecological_ripple",
+        player_intent=(
+            "Freeze the river zone so the charging brute loses traction, slides into the cracked watchtower pillar "
+            "and takes falling-rubble damage. Update the shared river terrain substrate cleanly (`walkable_ice`, removing "
+            "`impassable_water`) rather than writing a brute-only shortcut so the rest of the running world naturally reacts."
+        ),
+        world_summary=(
+            "Shared Zone: river (wet/impassable_water dividing West & East banks). "
+            "Entities (opaque IDs): player (ally, frost_ready), brute (charging east across river), "
+            "pillar (cracked/static on East bank), plus autonomous background ecology running independently."
+        ),
+        constraints=(
+            "Requires player 'frost_ready' to transform river zone into walkable_ice; pillar collapses ONLY after "
+            "high-speed sliding collision (>=2.0) on a 'cracked' pillar; intact pillars stay intact while the frozen river "
+            "still changes traversability for the rest of the living world."
+        ),
+        max_ticks=65,
+        build_positive_world=_s07_positive,
+        counterfactuals=(
+            CounterfactualCase("cf_no_frost", "No frost_ready -> river stays impassable, pillar intact, scavenger stranded", _s07_cf_no_frost, _s07_check_cf_no_frost),
+            CounterfactualCase("cf_intact_pillar", "Intact pillar -> river freezes & scavenger still crosses ice, pillar stays intact", _s07_cf_intact_pillar, _s07_check_cf_intact_pillar),
+        ),
+        build_stress_world=_s07_stress,
+        check_positive=_s07_check_pos,
+        reference_rule=_S07_REF,
+        partial_rule=_S07_LOCAL_HACK,
+        naive_buggy_rule=_S07_BUGGY,
     ),
 }

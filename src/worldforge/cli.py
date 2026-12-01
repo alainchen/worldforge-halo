@@ -160,19 +160,34 @@ def cmd_export_replay(scenario_id: str, output: str) -> int:
         return 1
     spec = SCENARIOS[scenario_id]
     verifier = RuleVerifier()
-    res = verifier.verify(spec, spec.reference_rule, capture_replay=True)
+    ref_res = verifier.verify(spec, spec.reference_rule, capture_replay=True)
+    left_res = verifier.verify(spec, spec.partial_rule, capture_replay=True)
     payload = {
         "scenario_id": spec.scenario_id,
         "title": spec.title,
         "player_intent": spec.player_intent,
-        "passed_all": res.passed_all,
-        "reward": res.reward,
-        "frames": res.replay_frames,
+        "left": {
+            "label": "Narrow Local Shortcut (Order-1 only / Dead World)",
+            "passed_all": left_res.passed_all,
+            "reward": left_res.reward,
+            "frames": left_res.replay_frames,
+            "diagnostics": left_res.format_feedback(),
+        },
+        "right": {
+            "label": "World-Law Substrate Rule (Order-1 + Order-2 Ecological Ripple)",
+            "passed_all": ref_res.passed_all,
+            "reward": ref_res.reward,
+            "frames": ref_res.replay_frames,
+            "diagnostics": ref_res.format_feedback(),
+        },
     }
     path = Path(output)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    print(f"Exported {len(res.replay_frames)} replay frames for {scenario_id} to {path.resolve()}")
+    if path.suffix == ".js":
+        path.write_text("window.WORLDFORGE_REPLAY = " + json.dumps(payload, indent=2) + ";\n", encoding="utf-8")
+    else:
+        path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    print(f"Exported side-by-side replay ({len(ref_res.replay_frames)} frames) for {scenario_id} to {path.resolve()}")
     return 0
 
 

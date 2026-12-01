@@ -143,6 +143,25 @@ def on_tick(api):
         truncated = "```python\ndef on_tick(api):\n    pass\n"
         self.assertEqual(extract_code_block(truncated), "def on_tick(api):\n    pass")
 
+    def test_s07_living_river_order2_ecological_ripple_distinguishes_world_law_from_local_hack(self) -> None:
+        spec = SCENARIOS["S07_living_river_ripple"]
+        # Reference world-law rule NEVER mentions the autonomous scavenger or food_cache!
+        self.assertNotIn("scavenger", spec.reference_rule)
+        self.assertNotIn("food_cache", spec.reference_rule)
+
+        ref_res = self.verifier.verify(spec, spec.reference_rule)
+        self.assertTrue(ref_res.passed_all, f"S07 reference failed:\n{ref_res.format_feedback()}")
+        self.assertAlmostEqual(ref_res.reward, 1.0, places=3)
+
+        # Narrow local hack passes Order-1 brute slide/collapse, but FAILS Order-2 autonomous scavenger crossing!
+        hack_res = self.verifier.verify(spec, spec.partial_rule)
+        self.assertFalse(hack_res.passed_all)
+        self.assertFalse(hack_res.gates["multi_seed_causality"].passed)
+        diag_text = "\n".join(hack_res.gates["multi_seed_causality"].diagnostics)
+        self.assertIn("Order-2", diag_text)
+        self.assertGreater(hack_res.reward, 0.30)
+        self.assertLess(hack_res.reward, 0.85)
+
     def test_standalone_wrapper_and_dataset_export(self) -> None:
         env = WorldForgeRLEnvironment(max_turns=2)
         env.reset("S01_torch_goblin_courier")

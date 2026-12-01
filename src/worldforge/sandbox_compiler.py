@@ -14,7 +14,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from worldforge.world import Entity, WorldState
+from worldforge.world import Entity, WorldState, WorldZone
 
 # Allowed built-ins inside compiled emergent rules
 SAFE_BUILTINS: dict[str, Any] = {
@@ -113,11 +113,32 @@ ALLOWED_RULE_TAGS = {
     "alerted",
     "flanked",
     "tied",
+    "walkable_ice",
+    "impassable_water",
+    "solid_cover",
+    "lit_zone",
 }
 
 
 class RuleExecutionError(RuntimeError):
     """Raised when a compiled rule violates runtime physics or budget limits."""
+
+
+@dataclass(frozen=True)
+class ZoneView:
+    """Immutable read-only snapshot of a shared terrain/affordance zone."""
+
+    id: str
+    kind: str
+    x_min: float
+    y_min: float
+    x_max: float
+    y_max: float
+    friction: float
+    tags: frozenset[str]
+
+    def contains(self, x: float, y: float, pad: float = 0.0) -> bool:
+        return (self.x_min - pad) <= x <= (self.x_max + pad) and (self.y_min - pad) <= y <= (self.y_max + pad)
 
 
 @dataclass(frozen=True)
@@ -256,6 +277,77 @@ class SafeWorldAPI:
     def has_line_of_sight(self, a_id: str | EntityView, b_id: str | EntityView) -> bool:
         self._charge_op(2)
         return self._world.has_line_of_sight(self._eid(a_id), self._eid(b_id))
+
+    def _zid(self, ref: str | ZoneView) -> str:
+        if isinstance(ref, ZoneView):
+            return ref.id
+        if isinstance(ref, str):
+            return ref
+        raise RuleExecutionError(f"Expected zone_id (str) or ZoneView, got {type(ref).__name__}.")
+
+    def _zone_view(self, z: WorldZone) -> ZoneView:
+        return ZoneView(
+            id=z.id,
+            kind=z.kind,
+            x_min=z.x_min,
+            y_min=z.y_min,
+            x_max=z.x_max,
+            y_max=z.y_max,
+            friction=z.friction,
+            tags=frozenset(z.tags),
+        )
+
+    def zones(self, kind: str | None = None, tag: str | None = None) -> list[ZoneView]:
+        """Query shared terrain/affordance zones (e.g., rivers, dark zones)."""
+        self._charge_op()
+        out: list[ZoneView] = []
+        for z in self._world.zones.values():
+            if kind is not None and z.kind != kind:
+                continue
+            if tag is not None and tag not in z.tags:
+                continue
+            out.append(self._zone_view(z))
+        return out
+
+    def transform_zone(
+        self,
+        zone_id: str | ZoneView,
+        add_tags: list[str] | None = None,
+        remove_tags: list[str] | None = None,
+        friction: float | None = None,
+    ) -> bool:
+        """Mutate a shared world terrain/affordance zone so ALL autonomous agents perceive the change."""
+        self._charge_op(2)
+        zid = self._zid(zone_id)
+        z = self._world.zones.get(zid)
+        if z is None:
+            return False
+        added: list[str] = []
+        for t in add_tags or []:
+            if t not in ALLOWED_RULE_TAGS:
+                self._world.invariant_violations.append(
+                    f"tick={self._world.tick}: disallowed zone tag '{t}' on '{zid}'"
+                )
+                return False
+            if t not in z.tags:
+                z.tags.add(t)
+                added.append(t)
+        removed: list[str] = []
+        for t in remove_tags or []:
+            if t in z.tags:
+                z.tags.discard(t)
+                removed.append(t)
+        if friction is not None:
+            if not math.isfinite(friction):
+                return False
+            z.friction = max(0.02, min(5.0, float(friction)))
+        if added or removed or friction is not None:
+            self._world.log_event(
+                "zone_transformed",
+                zid,
+                details={"added": added, "removed": removed, "friction": round(z.friction, 3)},
+            )
+        return True
 
     def recent_events(self, event_type: str | None = None, lookback: int = 2) -> list[dict[str, Any]]:
         self._charge_op()

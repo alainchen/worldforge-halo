@@ -86,11 +86,12 @@ All API methods accept either `e.id` (str) or `e` (`EntityView`).
 Available `SafeWorldAPI` methods:
 - Queries:
   `api.tick`, `api.dt`, `api.wind`, `api.state` (persistent dict across ticks),
-  `api.get(e)`, `api.entities(kind=None, tag=None)`, `api.distance(a, b)`,
+  `api.get(e)`, `api.entities(kind=None, tag=None)`, `api.zones(kind=None, tag=None)`, `api.distance(a, b)`,
   `api.has_tag(e, tag)`, `api.has_line_of_sight(a, b)`,
   `api.recent_events(event_type=None, lookback=2)`
     (e.g. `collision` events have `ev["actor_id"], ev["target_id"], ev["details"]["impact_speed"]`)
 - Bounded actuators:
+  `api.transform_zone(zone, add_tags=[...], remove_tags=[...], friction=None)` (updates shared world terrain substrate perceived by ALL autonomous ecosystem agents, e.g. freezing a river from `impassable_water` to `walkable_ice`)
   `api.attach(child, parent)` (range <= 3.0, non-static; attached child follows parent each tick)
   `api.add_tag(e, tag)` / `api.remove_tag(e, tag)`
     (allowed tags: lit, burning, wet, frozen, conductive, sliding, stunned, blinded, distracted, lured, triggered, collapsed, ignited, destroyed, fleeing, smoke, opaque, wind_driven, acoustic, alerted, flanked, tied)
@@ -99,9 +100,10 @@ Available `SafeWorldAPI` methods:
   `api.move_toward(e, x, y, speed)` (speed <= 6.5)
   `api.deal_damage(src, tgt, amount, reason, max_range=5.0)` (cap <= 45/hit, <= 90/target/episode, proximity checked)
   `api.spawn_effect(effect_id, kind, x, y, radius, tags=[...], vx=0.0, vy=0.0)` (max 12 spawns, radius <= 5.0)
-  `api.emit_event(event_type, actor, target=None, details=None)`
+  `api.emit_event(event_type, actor_id, target_id=None, details=None)`
 
 Strict rules:
+- Use ONLY the listed methods above (do NOT invent methods like `api.stun()`, `api.destroy()`, `api.vx()`). Represent state changes via `api.add_tag(e, "<tag>")` (e.g. `"ignited"`, `"frozen"`, `"sliding"`, `"collapsed"`, `"stunned"`, `"blinded"`, `"lured"`, `"triggered"`, `"distracted"`) and attribute damage to the physical hazard source (e.g. `barrel`, `pillar`, `boulder`, `puddle`).
 - No `import`, no `while` loops, no `_`/`__` private attributes, no I/O or `print`.
 - NEVER hardcode entity IDs or fixed (x, y) positions (IDs are randomized per seed); query by `kind`/`tag`.
 - Check every prerequisite (`lit`, `cracked`, `frost_ready`, `armed`, `shock_ready`, `fire_ready`, `bow_ready`, proximity, LOS, collision speed) so counterfactuals preserve valid intermediate actions without false-firing final effects.

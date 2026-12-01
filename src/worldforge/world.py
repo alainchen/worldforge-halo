@@ -83,8 +83,37 @@ class WorldEvent:
 
 
 @dataclass
+class WorldZone:
+    """A shared terrain/affordance zone (e.g., river, bridge, darkness) read by ALL autonomous agents."""
+
+    id: str
+    kind: str  # e.g. "river", "dark_zone", "choke_corridor"
+    x_min: float
+    y_min: float
+    x_max: float
+    y_max: float
+    friction: float = 1.8
+    tags: set[str] = field(default_factory=set)
+
+    def contains(self, x: float, y: float, pad: float = 0.0) -> bool:
+        return (self.x_min - pad) <= x <= (self.x_max + pad) and (self.y_min - pad) <= y <= (self.y_max + pad)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "kind": self.kind,
+            "x_min": round(self.x_min, 3),
+            "y_min": round(self.y_min, 3),
+            "x_max": round(self.x_max, 3),
+            "y_max": round(self.y_max, 3),
+            "friction": round(self.friction, 3),
+            "tags": sorted(self.tags),
+        }
+
+
+@dataclass
 class WorldState:
-    """Deterministic simulation arena with base physics and Smart-Object affordances."""
+    """Deterministic simulation arena with base physics, shared terrain zones, and autonomous ecology."""
 
     width: float = 20.0
     height: float = 20.0
@@ -92,10 +121,11 @@ class WorldState:
     wind: tuple[float, float] = (0.0, 0.0)
     tick: int = 0
     entities: dict[str, Entity] = field(default_factory=dict)
+    zones: dict[str, WorldZone] = field(default_factory=dict)
     events: list[WorldEvent] = field(default_factory=list)
     rule_state: dict[str, Any] = field(default_factory=dict)
     attachments: dict[str, str] = field(default_factory=dict)  # child_id -> parent_id
-    role_bindings: dict[str, str] = field(default_factory=dict)  # hidden logical role -> opaque entity_id
+    role_bindings: dict[str, str] = field(default_factory=dict)  # hidden logical role -> opaque entity/zone id
     record_frames: bool = False
     frames: list[dict[str, Any]] = field(default_factory=list)
 
@@ -107,6 +137,26 @@ class WorldState:
 
     def add_entity(self, entity: Entity) -> None:
         self.entities[entity.id] = entity
+
+    def add_zone(self, zone: WorldZone) -> None:
+        self.zones[zone.id] = zone
+
+    def is_blocked_by_impassable_zone(self, x: float, y: float) -> bool:
+        for z in self.zones.values():
+            if "impassable_water" in z.tags and z.contains(x, y):
+                return True
+        return False
+
+    def zone_friction_at(self, x: float, y: float, default_friction: float) -> tuple[float, bool]:
+        """Return (effective_friction, on_walkable_ice) from shared world terrain zones."""
+        eff = default_friction
+        on_ice = False
+        for z in self.zones.values():
+            if z.contains(x, y):
+                if "walkable_ice" in z.tags or "frozen" in z.tags:
+                    eff = min(eff, z.friction)
+                    on_ice = True
+        return eff, on_ice
 
     def log_event(
         self,
@@ -128,7 +178,10 @@ class WorldState:
     def snapshot(self) -> dict[str, Any]:
         return {
             "tick": self.tick,
+            "width": self.width,
+            "height": self.height,
             "entities": [e.to_dict() for e in self.entities.values()],
+            "zones": [z.to_dict() for z in self.zones.values()],
             "events": [ev.to_dict() for ev in self.events if ev.tick == self.tick],
         }
 
@@ -205,30 +258,76 @@ class WorldState:
                                 ent.vx = (ent.vx / spd) * max_spd
                                 ent.vy = (ent.vy / spd) * max_spd
 
+            # Autonomous ecological scavenger: seeks food_cache across the world,
+            # blocked by impassable_water zones until the shared world substrate changes!
+            if ent.kind == "scavenger" and "autonomous" in ent.tags:
+                goal = ent.meta.get("ecology_goal")
+                if goal is not None:
+                    gx, gy = goal
+                    dx, dy = gx - ent.x, gy - ent.y
+                    dist = math.hypot(dx, dy)
+                    if dist > 0.4:
+                        step_speed = float(ent.meta.get("move_speed", 3.2))
+                        probe_x = ent.x + (dx / dist) * 0.65
+                        probe_y = ent.y + (dy / dist) * 0.65
+                        if not self.is_blocked_by_impassable_zone(probe_x, probe_y):
+                            ent.vx = (dx / dist) * step_speed
+                            ent.vy = (dy / dist) * step_speed
+                            if "crossed_ice" not in ent.tags:
+                                _, on_ice = self.zone_friction_at(ent.x, ent.y, ent.friction)
+                                if on_ice:
+                                    ent.tags.add("crossed_ice")
+                                    self.log_event("ecology_crossed_ice", ent.id)
+                        else:
+                            # Stranded at the riverbank
+                            ent.vx *= 0.2
+                            ent.vy *= 0.2
+                    elif "reached_goal" not in ent.tags:
+                        ent.tags.add("reached_goal")
+                        ent.vx = 0.0
+                        ent.vy = 0.0
+                        self.log_event("ecology_goal_reached", ent.id)
+
             # Wind advection for drifting gas/smoke clouds
             if ent.kind == "smoke_cloud" and "wind_driven" in ent.tags:
                 ent.vx = self.wind[0]
                 ent.vy = self.wind[1]
 
-        # 2. Integrate positions + friction damping + boundary clamping
+        # 2. Integrate positions + friction damping + impassable water barriers + boundary clamping
         for ent in list(self.entities.values()):
             if not ent.alive:
                 continue
             if ent.id in self.attachments:
                 continue
 
-            ent.x += ent.vx * self.dt
-            ent.y += ent.vy * self.dt
+            eff_friction, on_ice = self.zone_friction_at(ent.x, ent.y, ent.friction)
+            if on_ice and ent.kind == "brute" and "charging" in ent.tags and "sliding" not in ent.tags:
+                ent.tags.add("sliding")
+                self.log_event("tag_added", ent.id, details={"tag": "sliding"})
 
-            # Exponential-like linear drag
-            damp = max(0.0, 1.0 - ent.friction * self.dt)
+            next_x = ent.x + ent.vx * self.dt
+            next_y = ent.y + ent.vy * self.dt
+            # Non-flying grounded actors respect impassable_water zones (except charging brutes crossing shallow ford if configured)
+            if (
+                ent.kind == "scavenger"
+                and self.is_blocked_by_impassable_zone(next_x, next_y)
+                and not self.is_blocked_by_impassable_zone(ent.x, ent.y)
+            ):
+                ent.vx = 0.0
+                ent.vy = 0.0
+            else:
+                ent.x = next_x
+                ent.y = next_y
+
+            # Exponential-like linear drag using shared terrain friction
+            damp = max(0.0, 1.0 - eff_friction * self.dt)
             if "charging" not in ent.tags and ent.kind != "smoke_cloud":
                 ent.vx *= damp
                 ent.vy *= damp
             elif "sliding" in ent.tags:
                 # Very low drag when sliding on ice
-                ent.vx *= max(0.0, 1.0 - min(ent.friction, 0.15) * self.dt)
-                ent.vy *= max(0.0, 1.0 - min(ent.friction, 0.15) * self.dt)
+                ent.vx *= max(0.0, 1.0 - min(eff_friction, 0.15) * self.dt)
+                ent.vy *= max(0.0, 1.0 - min(eff_friction, 0.15) * self.dt)
 
             # Check NaN/Inf invariant
             if not (
