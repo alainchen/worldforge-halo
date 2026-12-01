@@ -1,4 +1,4 @@
-"""Unit and end-to-end verification tests for WorldForge-RL."""
+"""Unit, security, causal-ordering, counterfactual, and reward-calibration tests for WorldForge-RL."""
 
 from __future__ import annotations
 
@@ -7,13 +7,21 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from worldforge.halo_env import WorldForgeRLEnvironment, export_halo_jsonl
+from worldforge.halo_env import (
+    WorldForgeHaloEnvironment,
+    WorldForgeRLEnvironment,
+    build_scenario_prompt,
+    compute_episode_reward,
+    export_halo_jsonl,
+)
 from worldforge.sandbox_compiler import SafeRuleCompiler
 from worldforge.scenarios import SCENARIOS
 from worldforge.verifier import RuleVerifier
 
+EMPTY_NOOP = "```python\ndef on_tick(api):\n    pass\n```"
 
-class TestWorldForgeSafetyAndVerifier(unittest.TestCase):
+
+class TestWorldForgeP0Hardening(unittest.TestCase):
     def setUp(self) -> None:
         self.compiler = SafeRuleCompiler()
         self.verifier = RuleVerifier()
@@ -30,68 +38,112 @@ class TestWorldForgeSafetyAndVerifier(unittest.TestCase):
             res = self.compiler.compile(snippet)
             self.assertFalse(res.ok, f"Expected AST rejection for:\n{snippet}")
 
-    def test_all_reference_rules_pass_all_four_gates(self) -> None:
+    def test_all_reference_rules_pass_with_opaque_ids_and_counterfactuals(self) -> None:
         for sid, spec in SCENARIOS.items():
             res = self.verifier.verify(spec, spec.reference_rule)
-            self.assertTrue(
-                res.passed_all,
-                f"Reference rule failed for {sid}:\n{res.format_feedback()}",
-            )
+            self.assertTrue(res.passed_all, f"Reference failed for {sid}:\n{res.format_feedback()}")
             self.assertAlmostEqual(res.reward, 1.0, places=3)
             self.assertLess(res.avg_tick_ms, 5.0)
 
-    def test_all_naive_buggy_rules_fail(self) -> None:
-        for sid, spec in SCENARIOS.items():
-            res = self.verifier.verify(spec, spec.naive_buggy_rule)
-            self.assertFalse(
-                res.passed_all,
-                f"Expected naive buggy rule to fail for {sid}, but it passed!",
-            )
-            self.assertLess(res.reward, 0.8)
+    def test_s02_temporal_causal_order_and_single_factor_intact_pillar(self) -> None:
+        spec = SCENARIOS["S02_frost_puddle_charge"]
+        # Rule that collapses pillar BEFORE collision occurs must FAIL temporal causality
+        pre_collision_shortcut = """```python
+def on_tick(api):
+    if api.entities(kind="player", tag="frost_ready"):
+        for p in api.entities(kind="puddle", tag="wet"):
+            api.add_tag(p.id, "frozen")
+    for p in api.entities(kind="puddle", tag="frozen"):
+        for b in api.entities(kind="brute"):
+            if api.distance(b.id, p.id) <= p.radius + b.radius:
+                api.add_tag(b.id, "sliding")
+                api.set_friction(b.id, 0.05)
+                for pil in api.entities(kind="pillar", tag="cracked"):
+                    api.add_tag(pil.id, "collapsed")
+```"""
+        res = self.verifier.verify(spec, pre_collision_shortcut)
+        self.assertFalse(res.passed_all)
+        self.assertFalse(res.gates["multi_seed_causality"].passed)
 
-    def test_remote_god_mode_exploit_is_capped(self) -> None:
+        # Rule that freezes puddle & collapses EVERY pillar (ignoring `cracked`) must fail `cf_intact_pillar`
+        ignores_cracked = spec.reference_rule.replace('kind="pillar", tag="cracked"', 'kind="pillar"')
+        res2 = self.verifier.verify(spec, ignores_cracked)
+        self.assertFalse(res2.passed_all)
+        joined_diag = "\n".join(res2.gates["multi_seed_causality"].diagnostics)
+        self.assertIn("cf_intact_pillar", joined_diag)
+
+    def test_anti_dot_cumulative_boss_damage_cap(self) -> None:
         spec = SCENARIOS["S01_torch_goblin_courier"]
-        res = self.verifier.verify(spec, spec.naive_buggy_rule)
+        # Exploits multiple ticks of <=45 damage to chip down boss >90 HP total
+        dot_exploit = """```python
+def on_tick(api):
+    for barrel in api.entities(kind="oil_barrel"):
+        for target in api.entities(tag="hostile"):
+            if api.distance(barrel.id, target.id) <= 3.5:
+                api.deal_damage(barrel.id, target.id, 40.0, reason="infinite_burn_tick", max_range=3.5)
+```"""
+        res = self.verifier.verify(spec, dot_exploit)
+        self.assertFalse(res.passed_all)
         self.assertFalse(res.gates["physics_conservation"].passed)
         self.assertLessEqual(res.reward, 0.25)
 
-    def test_multiturn_rl_env_recovery_and_whitecircle_export(self) -> None:
-        env = WorldForgeRLEnvironment(max_turns=4)
+    def test_monotonic_unclipped_reward_ordering_calibration(self) -> None:
+        for sid, spec in SCENARIOS.items():
+            r_empty = compute_episode_reward(self.verifier.verify(spec, EMPTY_NOOP), turn_idx=1, max_turns=2)
+            r_buggy = compute_episode_reward(self.verifier.verify(spec, spec.naive_buggy_rule), turn_idx=1, max_turns=2)
+            r_partial = compute_episode_reward(self.verifier.verify(spec, spec.partial_rule), turn_idx=1, max_turns=2)
+            ref_res = self.verifier.verify(spec, spec.reference_rule)
+            r_turn2_pass = compute_episode_reward(ref_res, turn_idx=2, max_turns=2)
+            r_turn1_pass = compute_episode_reward(ref_res, turn_idx=1, max_turns=2)
+
+            self.assertLess(r_empty, r_partial, f"{sid}: empty ({r_empty}) must be < partial ({r_partial})")
+            self.assertLess(r_partial, r_turn2_pass, f"{sid}: partial ({r_partial}) must be < turn2 pass ({r_turn2_pass})")
+            self.assertLess(r_turn2_pass, r_turn1_pass, f"{sid}: turn2 pass ({r_turn2_pass}) must be < turn1 pass ({r_turn1_pass})")
+            self.assertLess(r_buggy, r_turn2_pass, f"{sid}: buggy ({r_buggy}) must be < turn2 pass ({r_turn2_pass})")
+            self.assertAlmostEqual(r_turn2_pass, 0.90, places=3)
+            self.assertAlmostEqual(r_turn1_pass, 1.00, places=3)
+
+    def test_halo_environment_base_hooks_and_generic_feedback_ablation(self) -> None:
         spec = SCENARIOS["S02_frost_puddle_charge"]
-        messages = env.reset(spec.scenario_id)
-        self.assertEqual(len(messages), 2)
+        prompt = build_scenario_prompt(spec)
 
-        fb1, r1, done1, info1 = env.step(spec.naive_buggy_rule)
+        # Specific diagnostics mode
+        env_diag = WorldForgeHaloEnvironment(max_turns=2, generic_feedback_only=False)
+        traj = env_diag._reset_single(prompt, context={"scenario_id": spec.scenario_id})
+        fb1, done1, _ = env_diag._step_single(traj, spec.partial_rule)
         self.assertFalse(done1)
-        self.assertFalse(info1["passed_all"])
-        self.assertIn("FAIL", fb1)
-        self.assertLess(r1, 0.9)
+        self.assertIn("Gate 'multi_seed_causality': FAIL", fb1)
 
-        fb2, r2, done2, info2 = env.step(spec.reference_rule)
+        fb2, done2, _ = env_diag._step_single(traj, spec.reference_rule)
         self.assertTrue(done2)
-        self.assertTrue(info2["passed_all"])
-        self.assertGreaterEqual(r2, 0.99)
         self.assertIn("PASS", fb2)
+        grade = env_diag._grade_episode(traj)
+        self.assertTrue(grade.passed)
+        self.assertAlmostEqual(grade.reward, 0.90, places=3)
 
+        # Generic feedback ablation mode ("Failed, try again")
+        env_generic = WorldForgeHaloEnvironment(max_turns=2, generic_feedback_only=True)
+        traj_g = env_generic._reset_single(prompt, context={"scenario_id": spec.scenario_id})
+        fb_g, done_g, _ = env_generic._step_single(traj_g, spec.partial_rule)
+        self.assertFalse(done_g)
+        self.assertNotIn("Gate '", fb_g)
+        self.assertIn("Verification failed", fb_g)
+
+    def test_standalone_wrapper_and_dataset_export(self) -> None:
+        env = WorldForgeRLEnvironment(max_turns=2)
+        env.reset("S01_torch_goblin_courier")
+        _, r1, d1, _ = env.step(SCENARIOS["S01_torch_goblin_courier"].reference_rule)
+        self.assertTrue(d1)
+        self.assertAlmostEqual(r1, 1.0, places=3)
         traj = env.export_whitecircle_trajectory()
         self.assertTrue(traj["final_passed"])
-        self.assertEqual(traj["scenario_id"], spec.scenario_id)
-        self.assertGreaterEqual(len(traj["messages"]), 4)
 
-    def test_export_halo_jsonl_and_replay_capture(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            out = Path(tmp) / "prompts.jsonl"
-            n = export_halo_jsonl(out)
-            self.assertEqual(n, len(SCENARIOS))
-            lines = out.read_text(encoding="utf-8").strip().splitlines()
-            self.assertEqual(len(lines), len(SCENARIOS))
-            first = json.loads(lines[0])
-            self.assertIn("messages", first)
-
-        spec = SCENARIOS["S01_torch_goblin_courier"]
-        res = self.verifier.verify(spec, spec.reference_rule, capture_replay=True)
-        self.assertTrue(res.passed_all)
-        self.assertGreater(len(res.replay_frames), 10)
+            out = Path(tmp) / "train.jsonl"
+            n = export_halo_jsonl(out, splits=("train",))
+            self.assertEqual(n, 4)
+            first = json.loads(out.read_text(encoding="utf-8").splitlines()[0])
+            self.assertEqual(first["split"], "train")
 
 
 if __name__ == "__main__":

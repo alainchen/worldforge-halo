@@ -60,23 +60,31 @@ Unscripted Player Idea + World Smart-Object Registry
 Requires Python 3.11+.
 
 ```bash
-# 1. Run the multi-turn demo (naive god-mode attempt -> simulator diagnostics -> verified rule)
+# 1. Run the 2-turn demo (buggy shortcut -> temporal causal diagnostics -> verified rule)
 PYTHONPATH=src python -m worldforge.cli demo
 
-# 2. Verify all 6 WorldForgeBench scenarios (reference rules pass 1.000; buggy/exploit rules caught)
-PYTHONPATH=src python -m worldforge.cli verify-all
+# 2. Calibrate monotonic reward ordering across all scenarios (Buggy < Empty < Partial < T2-Pass < T1-Pass)
+PYTHONPATH=src python -m worldforge.cli calibrate-rewards
 
-# 3. Export Halo-ready prompt JSONL dataset
-PYTHONPATH=src python -m worldforge.cli export-dataset --output data/worldforge_bench.jsonl
+# 3. Run secret-free deterministic offline evaluation (3 fixed seeds, zero private API tokens)
+PYTHONPATH=src python -m worldforge.cli eval --preset reference --split all --seeds 11,29,47
 
-# 4. Export 60fps-ready JSON replay frames for web viewer (Lovable / Three.js)
-PYTHONPATH=src python -m worldforge.cli export-replay --scenario S01_torch_goblin_courier --output replays/s01_replay.json
+# 4. Export Halo-ready train/dev JSONL prompt datasets
+PYTHONPATH=src python -m worldforge.cli export-dataset --split train --output data/worldforge_train.jsonl
+PYTHONPATH=src python -m worldforge.cli export-dataset --split dev --output data/worldforge_dev.jsonl
 
-# 5. Run full unit & end-to-end test suite
+# 5. Export 60fps-ready JSON replay frames for web viewer (Lovable / Three.js)
+PYTHONPATH=src python -m worldforge.cli export-replay --scenario S02_frost_puddle_charge --output replays/s02_replay.json
+
+# 6. Run full unit, security, counterfactual & reward-calibration test suite
 PYTHONPATH=src python -m unittest discover -s tests -v
 ```
 
 *(On Windows PowerShell, set `$env:PYTHONPATH="src"` before running `python -m ...`, or install editably with `pip install -e .`.)*
+
+### Run on Google Colab (Single A100/H100 Smoke Test & Real Model Rollouts)
+
+Open [`notebooks/colab_worldforge_lab.ipynb`](https://colab.research.google.com/github/alainchen/worldforge-halo/blob/main/notebooks/colab_worldforge_lab.ipynb) directly in Google Colab to inspect `whitecircle/halo`'s `competition` branch, run real 2-turn multi-sample rollouts (including specific diagnostics vs. generic retry ablation), and verify single-GPU LoRA update + reload + secret-free offline eval.
 
 ---
 

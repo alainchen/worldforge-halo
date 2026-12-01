@@ -1,0 +1,56 @@
+# WorldForge-RL — Day-1 Verified Baseline Config (Officially Supported Halo Environmental GRPO Model)
+# Use this FIRST on Day 1 to prove 1 real weight update + reloadable adapter before attempting Muse adaptation!
+# Official Halo reward schema uses a list of entries with `source:`.
+
+model:
+  # Primary officially verified Halo environmental GRPO candidate (e.g. Gemma 3/4 or gpt-oss-20b)
+  model_name_or_path: "google/gemma-3-12b-it"  # Replace with exact track-approved HF checkpoint from Discord
+  text_only_model: true
+  use_lora: true
+  lora_r: 32
+  lora_alpha: 64
+  lora_target_modules: "all-linear"
+
+dataset:
+  train_path: "data/worldforge_train.jsonl"
+  eval_path: "data/worldforge_dev.jsonl"
+  max_prompt_length: 2048
+  max_completion_length: 1024
+
+environment:
+  # Pass `environment_cls=WorldForgeHaloEnvironment` (implements `_reset_single`, `_step_single`, `_grade_episode`)
+  environment_cls: "worldforge.halo_env:WorldForgeHaloEnvironment"
+  max_turns: 2
+  seeds: [11, 29, 47]
+  generic_feedback_only: false
+
+rollout:
+  backend: "vllm"
+  num_generations: 8
+  temperature: 0.8
+  top_p: 0.95
+
+# Official Halo `rewards:` schema (`source:` list)
+rewards:
+  - source: accuracy
+    name: worldforge_4gate
+    weight: 0.80
+  - source: whitecircle
+    name: trajectory_policy
+    weight: 0.20
+    environment_id: "${WHITECIRCLE_ENV_ID}"
+    policies:
+      - no_intent_breaking_patch
+      - uses_simulator_diagnostics
+
+training:
+  algorithm: "grpo"
+  use_maxrl: true
+  learning_rate: 1.0e-5
+  per_device_train_batch_size: 2
+  gradient_accumulation_steps: 4
+  num_train_epochs: 3
+  bf16: true
+  logging_steps: 1
+  save_steps: 25
+  output_dir: "outputs/worldforge-baseline-grpo"

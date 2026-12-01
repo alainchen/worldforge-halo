@@ -95,6 +95,7 @@ class WorldState:
     events: list[WorldEvent] = field(default_factory=list)
     rule_state: dict[str, Any] = field(default_factory=dict)
     attachments: dict[str, str] = field(default_factory=dict)  # child_id -> parent_id
+    role_bindings: dict[str, str] = field(default_factory=dict)  # hidden logical role -> opaque entity_id
     record_frames: bool = False
     frames: list[dict[str, Any]] = field(default_factory=list)
 

@@ -1,13 +1,11 @@
-# WorldForge-RL — Halo Async Multi-Turn Environmental GRPO Config (Template)
-# Launch on cloud GPUs (Modal / AWS / HF) with:
-#   halo launch grpo/environmental configs/halo_grpo_muse_glimmer.yaml
-#
-# Note: Per Halo docs (`halo/agent-docs/training-methods/README.md`), the GRPO
-# family currently operates in text-only mode. Setting `text_only_model: true`
-# keeps Muse Glimmer 30B lightweight and fast during multi-turn code/simulator RL.
+# WorldForge-RL — Time-Boxed Day-1 Meta Muse Track Adaptation Config
+# IMPORTANT: Per whitecircle/halo `competition` branch, Muse is an official track but NOT yet
+# listed in Halo's official compatibility matrix. Time-box Muse weight-update verification to Day 1;
+# if Muse cannot complete 1 full multi-turn GRPO update + adapter reload by end of Day 1, switch
+# primary track to `configs/halo_grpo_baseline_verified.yaml`.
 
 model:
-  model_name_or_path: "meta/Muse-Glimmer-30B"  # Replace with exact HF repo ID from track rules
+  model_name_or_path: "meta/Muse-Glimmer-30B"  # Verify exact HF repo ID in competition branch / Discord
   text_only_model: true
   use_lora: true
   lora_r: 32
@@ -15,35 +13,35 @@ model:
   lora_target_modules: "all-linear"
 
 dataset:
-  train_path: "data/worldforge_bench.jsonl"
+  train_path: "data/worldforge_train.jsonl"
+  eval_path: "data/worldforge_dev.jsonl"
   max_prompt_length: 2048
   max_completion_length: 1024
 
 environment:
-  # Register or pass `environment_cls=WorldForgeRLEnvironment` from `worldforge.halo_env`
-  environment_type: "custom"
-  environment_cls: "worldforge.halo_env:WorldForgeRLEnvironment"
-  max_turns: 4
+  environment_cls: "worldforge.halo_env:WorldForgeHaloEnvironment"
+  max_turns: 2
   seeds: [11, 29, 47]
+  generic_feedback_only: false
 
 rollout:
   backend: "vllm"
   num_generations: 8
   temperature: 0.8
   top_p: 0.95
-  # Optional speculative decoding on Muse Glimmer via vLLM DFlash path:
-  # speculative_decoding: "dflash"
 
+# Official Halo `rewards:` schema (`source:` list)
 rewards:
-  # Multi-term composite reward:
-  #   1. Deterministic 4-gate headless simulator verifier (AST + Physics + Multi-Seed Causality + Anti-Exploit)
-  #   2. White Circle API trajectory policy grader (penalizes lazy hacks & ignoring simulator diagnostics)
-  terms:
-    - name: "worldforge_4gate_verifier"
-      weight: 0.80
-    - name: "whitecircle_trajectory_policy"
-      weight: 0.20
-      policy_id: "${WHITECIRCLE_POLICY_ID}"
+  - source: accuracy
+    name: worldforge_4gate
+    weight: 0.80
+  - source: whitecircle
+    name: trajectory_policy
+    weight: 0.20
+    environment_id: "${WHITECIRCLE_ENV_ID}"
+    policies:
+      - no_intent_breaking_patch
+      - uses_simulator_diagnostics
 
 training:
   algorithm: "grpo"

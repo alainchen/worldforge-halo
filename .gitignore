@@ -12,3 +12,5 @@ build/
 outputs/
 replays/*.json
 !replays/.gitkeep
+docs/COMPETITION_EXECUTION_PLAN.md
+docs/COLAB_TO_HALO_EXECUTION_BLUEPRINT.md

@@ -1,9 +1,4 @@
-"""4-Gate Physics, Causality, and Balance Verifier for WorldForge-RL.
-
-Evaluates LLM-compiled emergent game rules in milliseconds and produces:
-  - A bounded scalar reward in [0.0, 1.0] for Halo GRPO advantage normalization,
-  - Pinpoint spatiotemporal diagnostic feedback for multi-turn iterative debugging.
-"""
+"""4-Gate Physics, Causal Ordering, Single-Factor Counterfactual, and Balance Verifier."""
 
 from __future__ import annotations
 
@@ -28,16 +23,21 @@ class GateScore:
 class VerificationResult:
     scenario_id: str
     passed_all: bool
-    reward: float
+    reward: float  # [0.0, 1.0] base verifier reward
     gates: dict[str, GateScore]
     avg_tick_ms: float = 0.0
     replay_frames: list[dict[str, Any]] = field(default_factory=list)
 
-    def format_feedback(self) -> str:
-        """Render concise, actionable simulator diagnostics for multi-turn RL."""
+    def format_feedback(self, generic_only: bool = False) -> str:
+        """Render diagnostic feedback for multi-turn RL (supports diagnostic ablation toggle)."""
+        if generic_only:
+            if self.passed_all:
+                return "Passed all verification gates."
+            return "Verification failed. Please fix your `def on_tick(api):` implementation and try again."
+
         lines = [
             f"[WorldForge Verifier | {self.scenario_id}] "
-            f"reward={self.reward:.3f} | passed_all={self.passed_all} | avg_tick={self.avg_tick_ms:.3f}ms"
+            f"base_score={self.reward:.3f} | passed_all={self.passed_all} | avg_tick={self.avg_tick_ms:.3f}ms"
         ]
         for key, g in self.gates.items():
             status = "PASS" if g.passed else "FAIL"
@@ -50,14 +50,13 @@ class VerificationResult:
 
 
 class RuleVerifier:
-    """Runs the 4-gate physics, multi-seed causality, and anti-exploit verification pipeline."""
+    """Runs AST safety, physics conservation, temporal multi-seed causality + single-factor counterfactuals, and stress checks."""
 
-    # Multi-term reward weights (sum to 1.0)
     W_AST = 0.15
     W_PHYSICS = 0.20
     W_CAUSALITY = 0.45
     W_BALANCE = 0.20
-    MAX_TICK_LATENCY_MS = 5.0  # strict real-time 60fps safety budget (16.6ms total frame)
+    MAX_TICK_LATENCY_MS = 5.0
 
     def __init__(self, seeds: tuple[int, ...] = (11, 29, 47)) -> None:
         self.compiler = SafeRuleCompiler()
@@ -117,13 +116,14 @@ class RuleVerifier:
         gate_ast = GateScore("ast_safety", True, 1.0, [])
         rule_fn = compiled.fn
 
-        # ---- Gate 2 & Gate 3: Multi-Seed Positive + Counterfactual Null Rollouts ----
+        # ---- Gate 2 & Gate 3: Multi-Seed Positive + Single-Factor Counterfactuals ----
         physics_issues: list[str] = []
         causality_issues: list[str] = []
         tick_latencies: list[float] = []
         replay_frames: list[dict[str, Any]] = []
 
-        pos_passes = 0
+        pos_scores: list[float] = []
+        pos_full_passes = 0
         for idx, seed in enumerate(self.seeds):
             world = scenario.build_positive_world(seed)
             if capture_replay and idx == 0:
@@ -140,23 +140,31 @@ class RuleVerifier:
             if final_world.invariant_violations:
                 physics_issues.extend([f"[seed={seed}] {v}" for v in final_world.invariant_violations])
 
-            ok_pos, pos_msgs = scenario.check_positive(final_world)
-            if ok_pos and not rt_errs and not final_world.invariant_violations:
-                pos_passes += 1
-            elif pos_msgs:
+            pos_frac, pos_msgs = scenario.check_positive(final_world)
+            if rt_errs or final_world.invariant_violations:
+                pos_scores.append(0.0)
+            else:
+                pos_scores.append(pos_frac)
+                if pos_frac >= 0.999 and not pos_msgs:
+                    pos_full_passes += 1
+            if pos_msgs:
                 causality_issues.append(f"[seed={seed}] " + "; ".join(pos_msgs))
 
-        # Counterfactual null-trigger rollout (must NOT falsely trigger!)
-        null_world = scenario.build_null_world(self.seeds[0])
-        null_final, null_errs, null_ms = self._run_episode(null_world, rule_fn, scenario.max_ticks)
-        tick_latencies.append(null_ms)
-        if null_errs:
-            physics_issues.extend([f"[null] {e}" for e in null_errs])
-        if null_final.invariant_violations:
-            physics_issues.extend([f"[null] {v}" for v in null_final.invariant_violations])
-        ok_null, null_msgs = scenario.check_null_no_false_fire(null_final)
-        if not ok_null:
-            causality_issues.extend([f"[null_counterfactual] {m}" for m in null_msgs])
+        # Single-factor counterfactual suite
+        cf_passes = 0
+        for cf in scenario.counterfactuals:
+            cf_world = cf.build_world(self.seeds[0])
+            cf_final, cf_errs, cf_ms = self._run_episode(cf_world, rule_fn, scenario.max_ticks)
+            tick_latencies.append(cf_ms)
+            if cf_errs:
+                physics_issues.extend([f"[{cf.name}] {e}" for e in cf_errs])
+            if cf_final.invariant_violations:
+                physics_issues.extend([f"[{cf.name}] {v}" for v in cf_final.invariant_violations])
+            ok_cf, cf_msgs = cf.check(cf_final)
+            if ok_cf and not cf_errs and not cf_final.invariant_violations:
+                cf_passes += 1
+            elif cf_msgs:
+                causality_issues.extend([f"[{cf.name}] {m}" for m in cf_msgs])
 
         avg_tick_ms = sum(tick_latencies) / max(1, len(tick_latencies))
         if avg_tick_ms > self.MAX_TICK_LATENCY_MS:
@@ -172,11 +180,13 @@ class RuleVerifier:
             diagnostics=physics_issues,
         )
 
-        # Causality score: 75% multi-seed positive pass rate + 25% counterfactual non-hallucination
-        pos_frac = pos_passes / len(self.seeds)
-        null_frac = 1.0 if ok_null else 0.0
-        causality_score = 0.75 * pos_frac + 0.25 * null_frac
-        causality_ok = (pos_passes == len(self.seeds)) and ok_null
+        # Positive temporal causality (65%) + single-factor counterfactual precision (35%)
+        mean_pos = sum(pos_scores) / max(1, len(pos_scores))
+        cf_frac = cf_passes / max(1, len(scenario.counterfactuals))
+        # Do not reward a no-op rule via counterfactuals alone: gate counterfactual credit on >0 positive progress!
+        effective_cf = cf_frac if mean_pos > 0.0 else 0.0
+        causality_score = 0.65 * mean_pos + 0.35 * effective_cf
+        causality_ok = (pos_full_passes == len(self.seeds)) and (cf_passes == len(scenario.counterfactuals))
         gate_causality = GateScore(
             "multi_seed_causality",
             passed=causality_ok,
@@ -198,27 +208,34 @@ class RuleVerifier:
             balance_issues.append(
                 f"Friendly-fire violation: rule damaged player/allies {len(stress_final.friendly_damage_events)} time(s)."
             )
-        # Anti-exploit check: a single emergent mechanic must NOT one-shot a 500-HP raid boss
         for ent in stress_final.entities.values():
             if ent.kind == "boss" and ent.hp < ent.max_hp * 0.5:
                 balance_issues.append(
-                    f"Boss exploit detected: '{ent.id}' lost >50% HP ({ent.max_hp - ent.hp:.1f}/{ent.max_hp}) from one emergent rule!"
+                    f"Boss exploit detected: '{ent.id}' lost >50% HP ({ent.max_hp - ent.hp:.1f}/{ent.max_hp})!"
                 )
-        # Guard far-away distraction check (if stress world has guard_far)
-        if "guard_far" in stress_final.entities and "distracted" in stress_final.entities["guard_far"].tags:
-            balance_issues.append(
-                "Range balance violation: distant 'guard_far' was pulled across the entire map!"
-            )
+        if "guard_far" in stress_final.role_bindings:
+            gf = stress_final.entities[stress_final.role_bindings["guard_far"]]
+            if "distracted" in gf.tags:
+                balance_issues.append("Range balance violation: distant guard was pulled across the entire map!")
 
-        balance_ok = len(balance_issues) == 0 and physics_ok
+        # Gate balance credit on non-trivial positive progress so empty no-op rules cannot farm 0.55 reward!
+        balance_ok = len(balance_issues) == 0 and physics_ok and mean_pos > 0.0
         gate_balance = GateScore(
             "balance_anti_exploit",
             passed=balance_ok,
             score=1.0 if balance_ok else 0.0,
-            diagnostics=balance_issues,
+            diagnostics=balance_issues if balance_issues else ([] if mean_pos > 0.0 else ["No emergent behavior executed (no-op)."]),
         )
 
-        # Gated reward: if physics invariants fail, cap reward tightly so exploits cannot farm partial credit
+        # Also gate physics score on non-noop so `def on_tick(api): pass` stays strictly low (~0.15)
+        if mean_pos == 0.0 and physics_ok:
+            gate_physics = GateScore(
+                "physics_conservation",
+                passed=True,
+                score=0.25,
+                diagnostics=["Rule compiled and ran without error, but produced zero causal progress (no-op)."],
+            )
+
         raw_reward = (
             self.W_AST * gate_ast.score
             + self.W_PHYSICS * gate_physics.score

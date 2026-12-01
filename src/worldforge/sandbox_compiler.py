@@ -150,6 +150,7 @@ class SafeWorldAPI:
     MAX_SPAWNS_PER_EPISODE = 12
     MAX_SINGLE_DAMAGE = 45.0
     MAX_DAMAGE_PER_TICK = 120.0
+    MAX_EPISODE_DAMAGE_PER_TARGET = 90.0
     MAX_SPEED_CMD = 6.5
     MAX_IMPULSE = 8.0
     MAX_ATTACH_RANGE = 3.0
@@ -159,6 +160,7 @@ class SafeWorldAPI:
         self._world = world
         self._ops_this_tick = 0
         self._damage_this_tick = 0.0
+        self._damage_per_target: dict[str, float] = {}
 
     def reset_tick_budget(self) -> None:
         self._ops_this_tick = 0
@@ -287,7 +289,9 @@ class SafeWorldAPI:
         ent = self._world.entities.get(entity_id)
         if ent is None or not ent.alive:
             return False
-        ent.tags.add(tag)
+        if tag not in ent.tags:
+            ent.tags.add(tag)
+            self._world.log_event("tag_added", entity_id, details={"tag": tag})
         return True
 
     def remove_tag(self, entity_id: str, tag: str) -> bool:
@@ -379,8 +383,15 @@ class SafeWorldAPI:
                 f"tick={self._world.tick}: per-tick damage budget exceeded ({self._damage_this_tick + amount:.1f}>{self.MAX_DAMAGE_PER_TICK})"
             )
             return False
+        prior_target_dmg = self._damage_per_target.get(target_id, 0.0)
+        if prior_target_dmg + amount > self.MAX_EPISODE_DAMAGE_PER_TARGET:
+            self._world.invariant_violations.append(
+                f"tick={self._world.tick}: cumulative episode damage on '{target_id}' ({prior_target_dmg + amount:.1f}) exceeds anti-DoT cap ({self.MAX_EPISODE_DAMAGE_PER_TARGET})"
+            )
+            return False
 
         self._damage_this_tick += amount
+        self._damage_per_target[target_id] = prior_target_dmg + amount
         self._world.total_rule_damage += amount
         tgt.hp = max(0.0, tgt.hp - amount)
         if "ally" in tgt.tags or tgt.kind == "player":
