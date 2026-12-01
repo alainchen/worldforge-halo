@@ -4,12 +4,19 @@
 #   torchrun --nproc_per_node=1 scripts/train_worldforge_halo.py configs/halo_grpo_baseline_verified.yaml
 
 # --- Model ---
-model_name_or_path: openai/gpt-oss-20b  # Or google/gemma-4-26b-a4b-it / Qwen/Qwen3-4B-Instruct-2507
+model_name_or_path: Qwen/Qwen3-4B-Instruct-2507  # Swap to unsloth/gpt-oss-20b-BF16 or google/gemma-4-26b-a4b-it for track runs
 attn_implementation: flash_attention_2
 use_peft: true
 lora_r: 32
 lora_alpha: 64
-lora_target_modules: all-linear
+lora_target_modules:
+  - q_proj
+  - k_proj
+  - v_proj
+  - o_proj
+  - gate_proj
+  - up_proj
+  - down_proj
 
 # --- Environment ---
 environment_type: worldforge
@@ -64,5 +71,5 @@ learning_rate: 1.0e-5
 bf16: true
 logging_steps: 1
 save_steps: 25
-report_to: []
+report_to: none
 output_dir: outputs/worldforge-baseline-grpo

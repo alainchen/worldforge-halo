@@ -231,7 +231,7 @@ def on_tick(api):
         spec_loader.loader.exec_module(mod)
 
         rows = mod.build_train_sft_rows()
-        self.assertEqual(len(rows), 90)  # 18 train scenarios x 5 verified trajectories
+        self.assertEqual(len(rows), 108)  # 18 train scenarios x 6 verified trajectories
         non_train_ids = {sid for sid, sp in SCENARIOS.items() if sp.split != "train"}
         for row in rows:
             self.assertEqual(row["split"], "train")
@@ -245,6 +245,29 @@ def on_tick(api):
                 if row["trajectory_type"] == "turn2_repair_index_traceback":
                     self.assertIn("line 2", msgs[3]["content"])
                     self.assertIn("IndexError", msgs[3]["content"])
+
+    def test_halo_native_trajectory_step_context_and_rollout_metrics(self) -> None:
+        """Ensure _step_single resolves scenario_id via info_bag even when Halo passes token_ids in context."""
+        halo_env = WorldForgeHaloEnvironment(max_turns=2)
+        spec = SCENARIOS["S07_living_river_ripple"]
+        # Test list-of-messages prompt input (Halo 1.3.0 supports str | list[dict])
+        msg_prompt = [{"role": "user", "content": f"Scenario ID: {spec.scenario_id}\nSolve it."}]
+        traj = halo_env._reset_single(msg_prompt, context={})
+        # Simulate Halo passing rollout engine telemetry dict WITHOUT scenario_id on _step_single
+        outcome = halo_env._step_single(
+            traj, spec.reference_rule, context={"token_ids": [1, 2, 3], "finish_reason": "stop"}
+        )
+        # StepOutcome must unpack cleanly as 5-tuple (matching Halo's NamedTuple StepOutcome)
+        t_out, rew, done, trunc, info = outcome
+        self.assertIs(t_out, traj)
+        self.assertEqual(rew, 0.0)
+        self.assertTrue(done)
+        self.assertFalse(trunc)
+        self.assertTrue(info["passed_all"])
+        metrics = halo_env.rollout_metrics(traj)
+        self.assertEqual(metrics["outcome/passed_all"], 1.0)
+        self.assertEqual(metrics["outcome/order2_passed"], 1.0)
+        self.assertEqual(metrics["outcome/gate_multi_seed_causality"], 1.0)
 
 
 if __name__ == "__main__":

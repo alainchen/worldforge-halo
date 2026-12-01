@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from worldforge.scenarios import SCENARIOS, ScenarioSpec
 from worldforge.verifier import RuleVerifier, VerificationResult
@@ -65,13 +65,12 @@ except Exception:  # noqa: BLE001
         def reward(self) -> float:
             return round(self.objective + sum(self.shaping.values()), 4)
 
-    @dataclass
-    class _HaloStepOutcome:  # type: ignore[no-redef]
+    class _HaloStepOutcome(NamedTuple):  # type: ignore[no-redef]
         trajectory: Any
         reward: float
         done: bool
         truncated: bool = False
-        info: dict[str, Any] = field(default_factory=dict)
+        info: dict[str, Any] = {}
 
 
 SYSTEM_PROMPT = """You are WorldForge, a Runtime Emergent Mechanic Compiler for a 60fps game engine.
@@ -138,6 +137,7 @@ class WorldForgeHaloEnvironment(_HaloEnvironmentBase):
 
     DEFAULT_MAX_TURNS = 2
     requires_answer = False
+    system_prompt: str | None = SYSTEM_PROMPT
     SHAPING_COMPONENTS = ("turn_efficiency",)
     LENGTH_CUTOFF_NUDGE = "Your previous response was cut off before finishing `def on_tick(api):`. Output a shorter, complete ```python ... ``` block."
     LENGTH_CUTOFF_NUDGE_NO_REASONING = LENGTH_CUTOFF_NUDGE
@@ -147,7 +147,7 @@ class WorldForgeHaloEnvironment(_HaloEnvironmentBase):
     def __init__(
         self,
         max_turns: int | None = None,
-        seeds: tuple[int, ...] = (11, 29, 47),
+        seeds: tuple[int, ...] | list[int] = (11, 29, 47),
         generic_feedback_only: bool = False,
         **kwargs: Any,
     ) -> None:
@@ -155,18 +155,48 @@ class WorldForgeHaloEnvironment(_HaloEnvironmentBase):
         if _HAS_HALO:
             super().__init__(max_turns=resolved_turns, **kwargs)
         self.max_turns = resolved_turns
-        self.verifier = RuleVerifier(seeds=tuple(seeds))
-        self.generic_feedback_only = generic_feedback_only
+        self.verifier = RuleVerifier(seeds=tuple(int(s) for s in seeds))
+        self.generic_feedback_only = bool(generic_feedback_only)
 
-    def _resolve_scenario(self, prompt: str, context: dict[str, Any] | None) -> ScenarioSpec:
-        ctx = context or {}
-        sid = ctx.get("scenario_id")
-        if sid is None and isinstance(ctx.get("context"), dict):
-            sid = ctx["context"].get("scenario_id")
-        if sid is None and isinstance(ctx.get("metadata"), dict):
-            sid = ctx["metadata"].get("scenario_id")
+    @staticmethod
+    def _prompt_to_text(prompt: str | list[dict[str, Any]]) -> str:
+        if isinstance(prompt, str):
+            return prompt
+        if isinstance(prompt, list):
+            for msg in reversed(prompt):
+                if isinstance(msg, dict) and msg.get("role") == "user":
+                    content = msg.get("content", "")
+                    if isinstance(content, str):
+                        return content
+                    if isinstance(content, list):
+                        return "".join(p.get("text", "") for p in content if isinstance(p, dict))
+        return ""
+
+    def _resolve_scenario(
+        self,
+        prompt: str | list[dict[str, Any]],
+        context: dict[str, Any] | None,
+        info_bag: dict[str, Any] | None = None,
+    ) -> ScenarioSpec:
+        sid: str | None = None
+        for bag in (info_bag, context):
+            if not isinstance(bag, dict):
+                continue
+            cand = bag.get("scenario_id")
+            if isinstance(cand, str) and cand in SCENARIOS:
+                sid = cand
+                break
+            for nested_key in ("context", "metadata"):
+                nested = bag.get(nested_key)
+                if isinstance(nested, dict):
+                    nc = nested.get("scenario_id")
+                    if isinstance(nc, str) and nc in SCENARIOS:
+                        sid = nc
+                        break
+            if sid is not None:
+                break
         if sid is None:
-            for line in prompt.splitlines():
+            for line in self._prompt_to_text(prompt).splitlines():
                 if line.startswith("Scenario ID:"):
                     sid = line.split(":", 1)[1].strip()
                     break
@@ -174,7 +204,7 @@ class WorldForgeHaloEnvironment(_HaloEnvironmentBase):
             raise KeyError(f"Could not resolve scenario_id '{sid}'. Available: {sorted(SCENARIOS)}")
         return SCENARIOS[sid]
 
-    def _reset_single(self, prompt: str, context: dict[str, Any] | None = None) -> Any:
+    def _reset_single(self, prompt: str | list[dict[str, Any]], context: dict[str, Any] | None = None) -> Any:
         spec = self._resolve_scenario(prompt, context)
         merged_ctx = dict(context or {})
         merged_ctx["scenario_id"] = spec.scenario_id
@@ -182,7 +212,12 @@ class WorldForgeHaloEnvironment(_HaloEnvironmentBase):
             prompt,
             merged_ctx,
             system_prompt=SYSTEM_PROMPT,
-            extra_info={"scenario_id": spec.scenario_id, "turns_used": 0, "last_result": None},
+            extra_info={
+                "scenario_id": spec.scenario_id,
+                "category": spec.category,
+                "turns_used": 0,
+                "last_result": None,
+            },
         )
 
     def _step_single(
@@ -194,10 +229,10 @@ class WorldForgeHaloEnvironment(_HaloEnvironmentBase):
         # Handle both Halo Trajectory objects (attribute `.info`/`.messages`) and local dict shim
         is_dict = isinstance(trajectory, dict)
         info_bag = trajectory["info"] if is_dict else trajectory.info
-        prompt = trajectory["prompt"] if is_dict else getattr(trajectory, "prompt", "")
-        ctx = context or (trajectory.get("context") if is_dict else getattr(trajectory, "context", {}))
+        prompt = trajectory["prompt"] if is_dict else ""
 
-        spec = self._resolve_scenario(prompt, ctx or {"scenario_id": info_bag.get("scenario_id")})
+        # Always resolve via info_bag FIRST because Halo passes step telemetry (token_ids/finish_reason) in `context`
+        spec = self._resolve_scenario(prompt, context, info_bag=info_bag)
         turn_idx = int(info_bag.get("turns_used", 0)) + 1
         result = self.verifier.verify(spec, action)
         feedback = result.format_feedback(generic_only=self.generic_feedback_only)
@@ -218,18 +253,19 @@ class WorldForgeHaloEnvironment(_HaloEnvironmentBase):
         else:
             # Inside native Halo: NEVER hand-append assistant message (Halo's step() appends it with token IDs/logprobs)
             if not done and _HaloMessage is not None:
-                trajectory.messages.append(_HaloMessage(role="user", content=feedback))
+                trajectory.add_message(_HaloMessage.user(feedback))
 
         step_info = {
             "turn": turn_idx,
             "scenario_id": spec.scenario_id,
+            "category": spec.category,
             "passed_all": result.passed_all,
             "base_reward": result.reward,
             "avg_tick_ms": result.avg_tick_ms,
             "feedback": feedback,
             "gates": {k: {"passed": v.passed, "score": v.score} for k, v in result.gates.items()},
         }
-        return _HaloStepOutcome(trajectory=trajectory, reward=0.0, done=done, truncated=False, info=step_info)
+        return _HaloStepOutcome(trajectory, 0.0, done, False, step_info)
 
     def _grade_episode(
         self,
@@ -250,6 +286,21 @@ class WorldForgeHaloEnvironment(_HaloEnvironmentBase):
             else:
                 turn_eff = round(0.10 * max(0.0, (self.max_turns - turn_idx) / (self.max_turns - 1)), 4)
         return _HaloEpisodeGrade(objective=objective, shaping={"turn_efficiency": turn_eff})
+
+    def rollout_metrics(self, trajectory: Any) -> dict[str, float]:
+        """Expose per-gate and Order-2 Living-World telemetry to Halo's training/W&B logger."""
+        metrics = super().rollout_metrics(trajectory) if _HAS_HALO else {}
+        info_bag = trajectory["info"] if isinstance(trajectory, dict) else trajectory.info
+        result: VerificationResult | None = info_bag.get("last_result")
+        if result is not None:
+            metrics["outcome/passed_all"] = 1.0 if result.passed_all else 0.0
+            metrics["outcome/avg_tick_ms"] = float(result.avg_tick_ms)
+            metrics["outcome/turns_used"] = float(info_bag.get("turns_used", 0))
+            for gname, gscore in result.gates.items():
+                metrics[f"outcome/gate_{gname}"] = float(gscore.score)
+            if "ecological" in str(info_bag.get("category", "")):
+                metrics["outcome/order2_passed"] = 1.0 if result.passed_all else 0.0
+        return metrics
 
 
 def register_worldforge_environment(name: str = "worldforge") -> bool:

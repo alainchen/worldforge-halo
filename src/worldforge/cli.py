@@ -154,40 +154,55 @@ def cmd_export_dataset(output: str, split: str) -> int:
     return 0
 
 
-def cmd_export_replay(scenario_id: str, output: str) -> int:
-    if scenario_id not in SCENARIOS:
-        print(f"Unknown scenario '{scenario_id}'. Available: {', '.join(SCENARIOS)}", file=sys.stderr)
-        return 1
+def _build_replay_entry(scenario_id: str) -> dict:
     spec = SCENARIOS[scenario_id]
     verifier = RuleVerifier()
     ref_res = verifier.verify(spec, spec.reference_rule, capture_replay=True)
     left_res = verifier.verify(spec, spec.partial_rule, capture_replay=True)
-    payload = {
+    return {
         "scenario_id": spec.scenario_id,
         "title": spec.title,
+        "category": spec.category,
         "player_intent": spec.player_intent,
         "left": {
-            "label": "Narrow Local Shortcut (Order-1 only / Dead World)",
+            "label": "Narrow Local Shortcut (Order-1 only)",
             "passed_all": left_res.passed_all,
             "reward": left_res.reward,
             "frames": left_res.replay_frames,
             "diagnostics": left_res.format_feedback(),
         },
         "right": {
-            "label": "World-Law Substrate Rule (Order-1 + Order-2 Ecological Ripple)",
+            "label": "World-Law Substrate Rule (Order-1 + Order-2 Ripple)",
             "passed_all": ref_res.passed_all,
             "reward": ref_res.reward,
             "frames": ref_res.replay_frames,
             "diagnostics": ref_res.format_feedback(),
         },
     }
+
+
+def cmd_export_replay(scenario_id: str, output: str) -> int:
+    sids = [s.strip() for s in scenario_id.split(",") if s.strip()]
+    for sid in sids:
+        if sid not in SCENARIOS:
+            print(f"Unknown scenario '{sid}'. Available: {', '.join(SCENARIOS)}", file=sys.stderr)
+            return 1
     path = Path(output)
     path.parent.mkdir(parents=True, exist_ok=True)
-    if path.suffix == ".js":
-        path.write_text("window.WORLDFORGE_REPLAY = " + json.dumps(payload, indent=2) + ";\n", encoding="utf-8")
+    if len(sids) == 1:
+        payload = _build_replay_entry(sids[0])
+        if path.suffix == ".js":
+            path.write_text("window.WORLDFORGE_REPLAY = " + json.dumps(payload, indent=2) + ";\n", encoding="utf-8")
+        else:
+            path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        print(f"Exported side-by-side replay ({len(payload['right']['frames'])} frames) for {sids[0]} to {path.resolve()}")
     else:
-        path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    print(f"Exported side-by-side replay ({len(ref_res.replay_frames)} frames) for {scenario_id} to {path.resolve()}")
+        pack = {"scenarios": [_build_replay_entry(sid) for sid in sids]}
+        if path.suffix == ".js":
+            path.write_text("window.WORLDFORGE_REPLAY_PACK = " + json.dumps(pack) + ";\n", encoding="utf-8")
+        else:
+            path.write_text(json.dumps(pack), encoding="utf-8")
+        print(f"Exported {len(sids)}-scenario replay pack ({', '.join(sids)}) to {path.resolve()}")
     return 0
 
 

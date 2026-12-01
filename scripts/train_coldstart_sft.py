@@ -218,6 +218,9 @@ def main() -> int:
     parser.add_argument("--no-4bit", dest="load_in_4bit", action="store_false")
     parser.add_argument("--eval-dev", action="store_true", default=True)
     parser.add_argument("--skip-eval-dev", dest="eval_dev", action="store_false")
+    parser.add_argument("--skip-pre-eval", action="store_true", default=False, help="Skip Pre-SFT Base Dev eval when already logged")
+    parser.add_argument("--eval-each-epoch", action="store_true", default=False, help="Save & evaluate Dev after every epoch to pick best ckpt_sft")
+    parser.add_argument("--log-every", type=int, default=15, help="Print intra-epoch progress every N sequences")
     parser.add_argument("--eval-max-new-tokens", type=int, default=512)
     args = parser.parse_args()
 
@@ -290,7 +293,7 @@ def main() -> int:
 
     # Optional: Paired Base Dev Evaluation BEFORE training (adapter disabled -> exact same weights!)
     base_dev_summary = None
-    if args.eval_dev:
+    if args.eval_dev and not args.skip_pre_eval:
         print("\n=== Pre-SFT Paired Baseline on Unseen Dev Split (6 scenarios) ===", flush=True)
         model.config.use_cache = True
         with model.disable_adapter():
@@ -314,8 +317,13 @@ def main() -> int:
     scaler = torch.amp.GradScaler("cuda", enabled=(not use_bf16))
     t_start = time.perf_counter()
     opt_step = 0
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    epoch_eval_history: list[dict] = []
 
     for epoch in range(1, args.epochs + 1):
+        model.train()
+        model.config.use_cache = False
         order = list(range(len(samples)))
         random.shuffle(order)
         epoch_loss = 0.0
@@ -332,7 +340,8 @@ def main() -> int:
                 loss = out.loss / args.grad_accum
 
             scaler.scale(loss).backward()
-            epoch_loss += float(out.loss.detach().cpu())
+            step_loss_val = float(out.loss.detach().cpu())
+            epoch_loss += step_loss_val
 
             if step_idx % args.grad_accum == 0 or step_idx == len(order):
                 scaler.unscale_(optimizer)
@@ -343,6 +352,14 @@ def main() -> int:
                 optimizer.zero_grad(set_to_none=True)
                 opt_step += 1
 
+            if args.log_every > 0 and (step_idx % args.log_every == 0) and step_idx < len(order):
+                elapsed = time.perf_counter() - t_start
+                print(
+                    f"  [Epoch {epoch}/{args.epochs} | seq {step_idx:>3}/{len(order)} | "
+                    f"avg_loss={epoch_loss / step_idx:.4f} | lr={scheduler.get_last_lr()[0]:.2e} | {elapsed:.0f}s]",
+                    flush=True,
+                )
+
         avg_loss = epoch_loss / len(order)
         elapsed = time.perf_counter() - t_start
         print(
@@ -351,8 +368,17 @@ def main() -> int:
             flush=True,
         )
 
-    out_dir = Path(args.output_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+        if args.eval_each_epoch and epoch < args.epochs:
+            ep_dir = out_dir / f"epoch_{epoch}"
+            ep_dir.mkdir(parents=True, exist_ok=True)
+            model.save_pretrained(ep_dir)
+            if args.eval_dev:
+                model.config.use_cache = True
+                ep_summary = evaluate_dev_split(
+                    tokenizer, model, label=f"SFT-EP{epoch}", max_new_tokens=args.eval_max_new_tokens, temperature=0.0
+                )
+                epoch_eval_history.append({"epoch": epoch, "train_loss": round(avg_loss, 4), "dev": ep_summary})
+
     model.save_pretrained(out_dir)
     tokenizer.save_pretrained(out_dir)
     print(f"\nSaved Cold-Start SFT LoRA adapter -> {out_dir.resolve()}", flush=True)
@@ -392,6 +418,7 @@ def main() -> int:
                 {
                     "base": base_dev_summary,
                     "sft": sft_dev_summary,
+                    "epoch_history": epoch_eval_history,
                     "paired_wtl": {"wins": wins, "ties": ties, "losses": losses},
                 },
                 indent=2,

@@ -1,101 +1,136 @@
 # WorldForge-RL
 
-**Physics- & Balance-Verified Open-Rule Runtime Compiler for Emergent Game Worlds on [Halo](https://github.com/whitecircle/halo)**
+**Physics- & Balance-Verified Open-Rule Runtime Compiler for Living Game Worlds on [Halo 1.3.0](https://github.com/whitecircle/halo)**
 
 Built for the **White Circle Halo Post-Training Competition (Dec 1–10, 2026)**.
 
 ---
 
-## Why This Exists (First Principles)
+## Motivation (First Principles)
 
-Modern interactive worlds are trapped between two broken extremes:
+Interactive game worlds sit between two failure modes:
 
-1. **Deterministic Game Engines (UE5 Mass AI / Smart Objects / StateTree / GTA-style scripts):**
-   Run at a rock-solid 60 FPS with strict physical consistency, **but only support interactions a designer explicitly pre-authored in an enum table**. If a player tries an unscripted idea (*"tie a lit torch to a fleeing goblin so it ignites enemy oil barrels"* or *"freeze a rain puddle under a charging brute so it loses traction and smashes a cracked pillar"*), the engine does nothing.
-2. **Pure Text / Chatbot AI Games (AI Dungeon / Generative Agents):**
-   Accept any player idea, **but hallucinate freely with zero physics conservation, zero game balance, and zero deterministic engine execution** — and 30B LLMs cannot sit inside a 16ms (60 FPS) real-time game frame loop.
+1. **Deterministic Engines (Smart Objects / StateTree / scripted triggers):**
+   Run cleanly at 60 FPS with consistent physics, **but only execute interactions a designer explicitly enumerated**. Unscripted player creativity (*"freeze the river under a charging brute so it smashes a cracked watchtower"*, *"tie a lit torch to a fleeing goblin running into a dark crypt"*) fails silently.
+2. **Text / Chatbot AI Worlds:**
+   Accept arbitrary player ideas, **but hallucinate without physics conservation, balance bounds, or sub-millisecond deterministic execution**.
 
-**WorldForge-RL resolves the mismatch by placing the post-trained model where it actually belongs:**
-as an **Asynchronous Emergent Mechanic Compiler** verified inside a deterministic headless physics & balance sandbox.
+**WorldForge-RL** trains a model via **Cold-Start SFT + 2-Turn Async Environmental GRPO on Halo 1.3.0** to act as an **Asynchronous Emergent Mechanic Compiler**: given an unscripted player idea and Smart-Object/terrain registry, it compiles a deterministic, AST-safe `def on_tick(api):` rule (~0.02 ms/tick) verified across randomized seeds, single-factor counterfactuals, adversarial stress tests, and **Order-2 Living-World Ecological Ripples**.
 
 ```text
-Unscripted Player Idea + World Smart-Object Registry
-                       │
-                       ▼
-   [Post-Trained Local LLM (e.g. Muse Glimmer 30B, LoRA)]
-     Compiles `def on_tick(api):` via SafeWorldAPI
-                       │
-                       ▼
-   ┌────────────────────────────────────────────────────────┐
-   │  4-Gate Headless Physics & Balance Verifier (<1 ms)    │
-   │  1. AST Safety Gate     (no imports / while / dunders) │
-   │  2. Physics Gate        (caps, range, 60fps op budget) │
-   │  3. Multi-Seed + Null   (randomized pos + no false-on) │
-   │  4. Anti-Exploit Stress (zero friendly-fire / 1-shots) │
-   └───────────┬───────────────────────────────┬────────────┘
-               │ FAIL: Pinpoint Tick Logs      │ PASS: 60fps Hot-Inject
-               ▼                               ▼
-   Halo Async Multi-Turn GRPO Loop      Live Engine + Web Replay
-   (+ White Circle Trajectory Policy)   (Lovable / Three.js)
+Unscripted Player Idea + Shared Terrain Zones & Smart-Object Registry
+                                  │
+                                  ▼
+     [Post-Trained LLM: Cold-Start SFT -> Halo 2-Turn Async GRPO]
+          Compiles `def on_tick(api):` via bounded SafeWorldAPI
+                                  │
+                                  ▼
+   ┌──────────────────────────────────────────────────────────────┐
+   │  4-Gate Deterministic Physics & Balance Verifier (~0.03ms)   │
+   │  1. AST Safety       (no imports / while / dunders / I/O)    │
+   │  2. Physics & Line#  (caps, range, 60fps op budget, trace)   │
+   │  3. Multi-Seed + CF  (opaque IDs, temporal chain, Order-2)   │
+   │  4. Anti-Exploit     (no friendly fire, cumulative DoT cap)  │
+   └──────────────┬───────────────────────────────┬───────────────┘
+                  │ FAIL: Pinpoint Line/Causal    │ PASS: 60fps Hot-Inject
+                  ▼       Diagnostics             ▼
+     Halo 1.3.0 DistributedAsyncEnvironmentalGRPOTrainer  Interactive 2D Replay
+     (+ optional White Circle trajectory policy)          (`viewer/index.html`)
 ```
 
 ---
 
-## Key Components
+## Core Thesis: World-Law Substrates & Order-2 Living-World Ripples
 
-* **Deterministic Headless World ([`src/worldforge/world.py`](src/worldforge/world.py))**: Sub-millisecond 2D/2.5D physics, friction/momentum, line-of-sight occlusion, attachments, wind advection, collision speed events, and JSON frame replay export.
-* **AST-Safe Rule Compiler & `SafeWorldAPI` ([`src/worldforge/sandbox_compiler.py`](src/worldforge/sandbox_compiler.py))**: Static AST whitelist (zero imports, zero `while` loops, zero private/dunder access) paired with bounded physical actuators enforcing proximity, single-hit damage caps, spawn limits, and per-tick CPU op budgets.
-* **4-Gate Verifier ([`src/worldforge/verifier.py`](src/worldforge/verifier.py))**:
-  * **Gate 1 (`ast_safety`)**: Safe deterministic compilation.
-  * **Gate 2 (`physics_conservation`)**: Zero NaN/Inf, zero invariant/range/damage-cap/spam violations, strict `< 5ms/tick` latency budget.
-  * **Gate 3 (`multi_seed_causality`)**: Evaluates across randomized spatial seeds (defeating hardcoded coordinates) **plus** a counterfactual *null-trigger* world (defeating blind rule firing when physical prerequisites are absent).
-  * **Gate 4 (`balance_anti_exploit`)**: Adversarial stress rollout checking zero friendly-fire damage, no raid-boss one-shot exploits, and bounded perception/effect ranges.
-* **WorldForgeBench Starter Suite ([`src/worldforge/scenarios.py`](src/worldforge/scenarios.py))**: 6 unscripted player creativity scenarios spanning attachment & combustion, ice-friction momentum & structural collapse, affordance coin-bait traps, conductive water arc lightning, wind-advected smoke LOS ambushes, and acoustic stealth lures.
-* **Halo Multi-Turn RL Adapter ([`src/worldforge/halo_env.py`](src/worldforge/halo_env.py)) & Config ([`configs/halo_grpo_muse_glimmer.yaml`](configs/halo_grpo_muse_glimmer.yaml))**: Pure-text multi-turn compile → simulate → diagnose → refine loop built natively for `DistributedAsyncEnvironmentalGRPOTrainer` (`text_only_model: true`) and White Circle trajectory policy grading.
+A narrow local shortcut can fake Order-1 (*"push the brute into the pillar"*), while leaving the shared game world unchanged. **WorldForgeBench v2** tests whether a compiled rule updates the **shared physical terrain substrate** via `api.transform_zone(...)` or physical effects so **unmentioned autonomous ecosystem actors** react naturally over continued simulation ticks:
+
+| Shared World Substrate | Order-1 Player Intent | Unscripted Order-2 Ecological Ripple |
+| :--- | :--- | :--- |
+| **Terrain Ice** (`impassable_water → walkable_ice`) | Freeze river so charging heavy unit slides into cracked pillar | Stranded autonomous `scavenger` crosses the frozen river to reach East Bank `food_cache` |
+| **Illumination** (`dark_zone → lit_zone`) | Ignite brazier or carry lit torch into dark crypt | Light-sensitive `night_stalker` flees newly illuminated crypt to shadow den |
+| **Structural Chokepoint** (`blocked_path`, `solid_cover`) | Collapse overhang/viaduct onto charging enemy or trap | Autonomous `patrol_raider` is physically cut off by rubble; fleeing `villager` escapes |
+| **Atmospheric & Acoustic** (`smoke_zone`, `acoustic`) | Drift wind-driven smoke across courtyard + ring bell | Cautious `scout` slips past blinded archer & distracted guard; skittish `herd` scatters |
 
 ---
 
-## Quickstart (Zero External Dependencies)
+## WorldForgeBench v2 (32 Scenarios, Strict Zero-Leakage Split)
 
-Requires Python 3.11+.
+Split strictly by **causal combination** (no reskins across splits), calibrated so every scenario satisfies monotonic reward ordering `Empty (0.180) < Buggy <= 0.516 < Partial (0.632–0.795) < Turn-2 Pass (0.900) < Turn-1 Pass (1.000)`:
+
+* **`train` (18 scenarios)** — `S01–S04` + `T01–T14` ([`data/worldforge_train.jsonl`](data/worldforge_train.jsonl), [`data/worldforge_sft_train.jsonl`](data/worldforge_sft_train.jsonl)): covers all `SafeWorldAPI` primitives, counterfactuals, and single-substrate Order-2 ripples.
+* **`dev` (6 scenarios)** — `S05–S07` + `D08–D10` ([`data/worldforge_dev.jsonl`](data/worldforge_dev.jsonl)): unseen cross-mechanic combinations (mobile torch courier illuminating dark crypt `D08`, coin trap collapsing viaduct to block pursuit `D09`, dual wind-smoke + acoustic bell stealth `D10`).
+* **`test` — Sealed (8 scenarios)** — `X01–X08` ([`data/worldforge_test_sealed.jsonl`](data/worldforge_test_sealed.jsonl)): permanently held out until final freeze; includes twin-zone manipulation (`X05`) and the **Twin-Substrate Frozen Crypt Capstone (`X08`)** verifying two independent ecological ripples under independent single-factor counterfactuals.
+
+---
+
+## Early Empirical Progress (Unseen `dev` Split, Zero Leakage)
+
+Evaluated with `Qwen/Qwen2.5-Coder-7B-Instruct` (4-bit NF4, greedy `temp=0.0`, 2-turn verifier loop) on all 6 unseen `dev` scenarios (`S05–S07`, `D08–D10`):
+
+| Model Stage | Training Data | Dev Mean Reward | Paired W / T / L | Notable Qualitative Behavior on Unseen Dev |
+| :--- | :--- | :---: | :---: | :--- |
+| **Base 7B** | None | `0.142` | — | Crashes at tick 0 (`tag="player"` `IndexError`, hallucinated APIs), `Order-2 = 0/4` |
+| **+ Cold-Start LoRA SFT** | 90 Train-only last-turn-masked seqs (`3 ep`) | **`0.281` (+98%)** | **`4W / 2T / 0L`** | Zero runtime crashes; **`S07` jumps `0.135 → 0.834` (100% Order-2 Scavenger Crossing passed!)**; `D08` autonomously composes `z.contains(t.x, t.y) -> transform_zone(crypt, lit_zone)` |
+| **+ Halo 2-Turn Async GRPO** | `data/worldforge_train.jsonl` | *Next (Day 1–2)* | *Next* | Eliminates remaining 1-token precision slips & sharpens Turn-2 diagnostic self-repair |
+
+---
+
+## Quickstart (Core Engine: Zero External Dependencies)
+
+Requires Python 3.11+. All core simulation, verification, reward calibration, and offline evaluation commands run with zero third-party packages and zero private API tokens:
 
 ```bash
-# 1. Run the 2-turn demo (buggy shortcut -> temporal causal diagnostics -> verified rule)
+# 1. Run 2-turn compile -> diagnose -> refine demo
 PYTHONPATH=src python -m worldforge.cli demo
 
-# 2. Calibrate monotonic reward ordering across all scenarios (Buggy < Empty < Partial < T2-Pass < T1-Pass)
+# 2. Verify monotonic reward calibration across all 32 scenarios
 PYTHONPATH=src python -m worldforge.cli calibrate-rewards
 
-# 3. Run secret-free deterministic offline evaluation (3 fixed seeds, zero private API tokens)
-PYTHONPATH=src python -m worldforge.cli eval --preset reference --split all --seeds 11,29,47
+# 3. Secret-free deterministic offline evaluation (3 fixed seeds)
+PYTHONPATH=src python -m worldforge.cli eval --preset reference --split dev --seeds 11,29,47
 
-# 4. Export Halo-ready train/dev JSONL prompt datasets
-PYTHONPATH=src python -m worldforge.cli export-dataset --split train --output data/worldforge_train.jsonl
-PYTHONPATH=src python -m worldforge.cli export-dataset --split dev --output data/worldforge_dev.jsonl
+# 4. Build verified Train-only Cold-Start SFT dataset (108 trajectories, 0 dev/test leakage)
+PYTHONPATH=src python scripts/build_sft_dataset.py
 
-# 5. Export 60fps-ready JSON replay frames for web viewer (Lovable / Three.js)
-PYTHONPATH=src python -m worldforge.cli export-replay --scenario S02_frost_puddle_charge --output replays/s02_replay.json
+# 5. Export 4-substrate side-by-side web replay pack for `viewer/index.html`
+PYTHONPATH=src python -m worldforge.cli export-replay \
+    --scenario S07_living_river_ripple,D08_dark_crypt_torch_carrier,D09_collapse_bridge_cut_pursuit,D10_wind_mist_courtyard_stealth \
+    --output viewer/worldforge_replays.js
 
-# 6. Run full unit, security, counterfactual & reward-calibration test suite
+# 6. Run full test suite (13 tests: AST safety, counterfactuals, Order-2 ripples, Halo contract, SFT zero-leakage)
 PYTHONPATH=src python -m unittest discover -s tests -v
 ```
 
-*(On Windows PowerShell, set `$env:PYTHONPATH="src"` before running `python -m ...`, or install editably with `pip install -e .`.)*
+### Halo 1.3.0 Training (Modal Serverless / Hopper & Blackwell Nodes)
 
-### Run on Google Colab (Single A100/H100 Smoke Test & Real Model Rollouts)
-
-Open [`notebooks/colab_worldforge_lab.ipynb`](https://colab.research.google.com/github/alainchen/worldforge-halo/blob/main/notebooks/colab_worldforge_lab.ipynb) directly in Google Colab to inspect `whitecircle/halo`'s `competition` branch, run real 2-turn multi-sample rollouts (including specific diagnostics vs. generic retry ablation), and verify single-GPU LoRA update + reload + secret-free offline eval.
+* **Stage 1 — Cold-Start SFT** ([`configs/halo_sft_coldstart.yaml`](configs/halo_sft_coldstart.yaml), `train_on_last_assistant_only: true`):
+  ```bash
+  modal run scripts/modal_launch_halo.py::run_sft --model-id Qwen/Qwen3-4B-Instruct-2507
+  ```
+* **Stage 2 — 2-Turn Async Environmental GRPO** ([`scripts/train_worldforge_halo.py`](scripts/train_worldforge_halo.py), [`configs/halo_grpo_baseline_verified.yaml`](configs/halo_grpo_baseline_verified.yaml)):
+  ```bash
+  modal run scripts/modal_launch_halo.py::run_grpo --model-id /mnt/halo/checkpoints/worldforge-sft-qwen3-4b --max-steps 20
+  ```
+* **Single-GPU Local / Colab Cold-Start SFT + Paired Dev Eval**:
+  ```bash
+  PYTHONPATH=src python scripts/train_coldstart_sft.py \
+      --model Qwen/Qwen2.5-Coder-7B-Instruct \
+      --dataset data/worldforge_sft_train.jsonl \
+      --epochs 2 --eval-each-epoch --eval-dev
+  ```
 
 ---
 
-## Competition Tracks Targeted
+## Repository Layout
 
-* **Meta (`Best Muse post-training`)**: Post-training `Muse Glimmer 30B` (`text_only_model: true` + LoRA) to compile physics- and balance-verified emergent mechanics for local game-dev workflows.
-* **White Circle (`Best use of White Circle`)**: Multi-turn trajectory policy grading ensuring the compiler genuinely incorporates simulator diagnostics and avoids reward hacking.
-* **Modal (`Best use of Modal`)**: Parallel serverless sandboxes scaling multi-seed & adversarial stress verification during async GRPO rollouts.
-* **Lovable (`Best use of Lovable`)**: Interactive side-by-side web sandbox replaying base-model failures vs. Halo-trained compiled mechanics live in the browser.
-
----
+* `src/worldforge/world.py` — Deterministic headless 2D physics, shared `WorldZone` substrates, and autonomous ecological agents.
+* `src/worldforge/sandbox_compiler.py` — AST whitelist compiler & physics-bounded `SafeWorldAPI`.
+* `src/worldforge/verifier.py` — 4-gate verifier with line-numbered runtime tracebacks & anti-exploit guards.
+* `src/worldforge/scenarios.py`, `scenarios_train.py`, `scenarios_eval.py` — 32-scenario `WorldForgeBench v2` (`18 train / 6 dev / 8 sealed test`).
+* `src/worldforge/halo_env.py` — Native Halo 1.3.0 `EnvironmentBase` adapter (`_reset_single`, `_step_single`, `_grade_episode`, `rollout_metrics`).
+* `configs/` — Halo 1.3.0 SFT & Environmental GRPO flat YAML configs.
+* `scripts/` — Train-only SFT builder, last-turn-masked LoRA trainer, Halo GRPO launcher, Modal serverless runner, local rollout/Q2 ablation runner.
+* `viewer/` — Side-by-side 4-substrate HTML5 Canvas replay explorer (`index.html` + `worldforge_replays.js`).
 
 ## License
 

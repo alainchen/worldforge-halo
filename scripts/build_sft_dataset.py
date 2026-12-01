@@ -57,6 +57,49 @@ def _make_schema_hallucination_draft(spec: ScenarioSpec) -> str:
     )
 
 
+def _make_precision_slip_draft(spec: ScenarioSpec) -> str:
+    """Realistic general SafeWorldAPI precision mistakes (strictly synthesized on train scenarios):
+    - Keying collision pairs by opaque `ev["actor_id"]` instead of `a.kind`
+    - Swapping `(effect_id, kind)` arguments in `api.spawn_effect`
+    - Swapping `(child, parent)` or targeting `player` in `api.attach`
+    """
+    ref = spec.reference_rule
+    if "a.kind: a, b.kind: b" in ref:
+        return ref.replace("{a.kind: a, b.kind: b}", '{ev["actor_id"]: a, ev["target_id"]: b}')
+    if "api.spawn_effect(" in ref:
+        # Swap the first two string arguments (effect_id, kind) in the first spawn_effect call
+        import re
+
+        swapped, count = re.subn(
+            r'api\.spawn_effect\(\s*"([^"]+)"\s*,\s*"([^"]+)"',
+            r'api.spawn_effect("\2", "\1"',
+            ref,
+            count=1,
+        )
+        if count == 1 and swapped != ref:
+            return swapped
+    if "api.attach(" in ref:
+        # Swap (child, parent) order in attach call
+        import re
+
+        swapped, count = re.subn(
+            r"api\.attach\(\s*([a-zA-Z_][\w\.]*)\s*,\s*([a-zA-Z_][\w\.]*)\s*\)",
+            r"api.attach(\2, \1)",
+            ref,
+            count=1,
+        )
+        if count == 1 and swapped != ref:
+            return swapped
+    # Fallback general precision slip: omit prerequisite tag check so counterfactual fails
+    return (
+        "```python\n"
+        "def on_tick(api):\n"
+        '    for e in api.entities(kind="player"):\n'
+        '        api.emit_event("noop_probe", e)\n'
+        "```"
+    )
+
+
 def build_train_sft_rows(seeds: tuple[int, ...] = (11, 29, 47)) -> list[dict]:
     verifier = RuleVerifier(seeds=seeds)
     train_specs = [spec for spec in SCENARIOS.values() if spec.split == "train"]
@@ -92,12 +135,13 @@ def build_train_sft_rows(seeds: tuple[int, ...] = (11, 29, 47)) -> list[dict]:
             }
         )
 
-        # 2-5. Real simulator-grounded Turn-2 repair trajectories
+        # 2-6. Real simulator-grounded Turn-2 repair trajectories
         defective_drafts = [
             ("turn2_repair_partial", spec.partial_rule),
             ("turn2_repair_buggy", spec.naive_buggy_rule),
             ("turn2_repair_index_traceback", _make_index_error_draft(spec)),
             ("turn2_repair_schema_hallucination", _make_schema_hallucination_draft(spec)),
+            ("turn2_repair_precision_slip", _make_precision_slip_draft(spec)),
         ]
         for traj_type, draft in defective_drafts:
             draft_res = verifier.verify(spec, draft)
