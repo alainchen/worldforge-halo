@@ -162,6 +162,49 @@ def on_tick(api):
         self.assertGreater(hack_res.reward, 0.30)
         self.assertLess(hack_res.reward, 0.85)
 
+    def test_runtime_traceback_includes_line_number_and_snippet(self) -> None:
+        bad_rule = """```python
+def on_tick(api):
+    # Buggy query: tag='player' instead of kind='player'
+    p = api.entities(tag="player")[0]
+    api.add_tag(p, "lit")
+```"""
+        res = self.verifier.verify(SCENARIOS["S07_living_river_ripple"], bad_rule)
+        self.assertFalse(res.passed_all)
+        diag = "\n".join(res.gates["physics_conservation"].diagnostics)
+        self.assertIn("line 3", diag)
+        self.assertIn('tag="player"', diag)
+        self.assertIn("IndexError", diag)
+
+    def test_worldforge_bench_v2_splits_and_twin_substrate_capstone(self) -> None:
+        splits = {"train": [], "dev": [], "test": []}
+        for sid, spec in SCENARIOS.items():
+            self.assertIn(spec.split, splits)
+            splits[spec.split].append(sid)
+        self.assertEqual(len(splits["train"]), 18)
+        self.assertEqual(len(splits["dev"]), 6)
+        self.assertEqual(len(splits["test"]), 8)
+        self.assertEqual(len(SCENARIOS), 32)
+
+        # Verify all 4 living-world ecological substrates + Twin-Substrate Capstone (X08) never hardcode ecosystem actors
+        for sid, forbidden_tokens in [
+            ("T09_cavern_brazier_light_ripple", ("night_stalker",)),
+            ("T10_overhang_collapse_chokepoint", ("villager", "patrol_raider")),
+            ("T11_smokescreen_courtyard_scout", ("scout",)),
+            ("T14_bell_echo_herd_scatter", ("herd",)),
+            ("D08_dark_crypt_torch_carrier", ("night_stalker",)),
+            ("D09_collapse_bridge_cut_pursuit", ("villager", "patrol_raider")),
+            ("D10_wind_mist_courtyard_stealth", ("scout",)),
+            ("X08_twin_substrate_frozen_crypt", ("scavenger", "food_cache", "night_stalker")),
+        ]:
+            spec = SCENARIOS[sid]
+            for tok in forbidden_tokens:
+                self.assertNotIn(tok, spec.reference_rule, f"{sid} reference leaked ecosystem actor '{tok}'")
+            ref_res = self.verifier.verify(spec, spec.reference_rule)
+            part_res = self.verifier.verify(spec, spec.partial_rule)
+            self.assertTrue(ref_res.passed_all, f"{sid} reference failed:\n{ref_res.format_feedback()}")
+            self.assertFalse(part_res.passed_all, f"{sid} partial shortcut should NOT pass all gates!")
+
     def test_standalone_wrapper_and_dataset_export(self) -> None:
         env = WorldForgeRLEnvironment(max_turns=2)
         env.reset("S01_torch_goblin_courier")
@@ -174,7 +217,7 @@ def on_tick(api):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "train.jsonl"
             n = export_halo_jsonl(out, splits=("train",))
-            self.assertEqual(n, 4)
+            self.assertEqual(n, 18)
             first = json.loads(out.read_text(encoding="utf-8").splitlines()[0])
             self.assertEqual(first["split"], "train")
 

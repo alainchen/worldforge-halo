@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+import traceback
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -62,11 +63,33 @@ class RuleVerifier:
         self.compiler = SafeRuleCompiler()
         self.seeds = seeds
 
+    def _format_runtime_exc(self, tick: int, exc: Exception, source: str) -> str:
+        """Attach exact rule line number and offending snippet (standard traceback, zero answer leakage)."""
+        tb_entries = traceback.extract_tb(exc.__traceback__)
+        rule_lineno: int | None = None
+        for frame in reversed(tb_entries):
+            if frame.filename == "<emergent_rule>":
+                rule_lineno = frame.lineno
+                break
+        if rule_lineno is not None and source:
+            lines = source.splitlines()
+            if 1 <= rule_lineno <= len(lines):
+                snippet = lines[rule_lineno - 1].strip()
+                if len(snippet) > 90:
+                    snippet = snippet[:87] + "..."
+                if isinstance(exc, RuleExecutionError):
+                    return f"tick={tick} line {rule_lineno} (`{snippet}`): {exc}"
+                return f"tick={tick} line {rule_lineno} (`{snippet}`): {type(exc).__name__}: {exc}"
+        if isinstance(exc, RuleExecutionError):
+            return f"tick={tick}: {exc}"
+        return f"tick={tick}: {type(exc).__name__}: {exc}"
+
     def _run_episode(
         self,
         world: WorldState,
         rule_fn: Callable[[SafeWorldAPI], None],
         max_ticks: int,
+        source: str = "",
     ) -> tuple[WorldState, list[str], float]:
         api = SafeWorldAPI(world)
         runtime_errors: list[str] = []
@@ -76,11 +99,8 @@ class RuleVerifier:
             api.reset_tick_budget()
             try:
                 rule_fn(api)
-            except RuleExecutionError as exc:
-                runtime_errors.append(f"tick={world.tick}: {exc}")
-                break
             except Exception as exc:  # noqa: BLE001
-                runtime_errors.append(f"tick={world.tick}: {type(exc).__name__}: {exc}")
+                runtime_errors.append(self._format_runtime_exc(world.tick, exc, source))
                 break
 
             world.step_base_physics()
@@ -130,7 +150,9 @@ class RuleVerifier:
                 world.record_frames = True
                 world.frames.append(world.snapshot())
 
-            final_world, rt_errs, avg_ms = self._run_episode(world, rule_fn, scenario.max_ticks)
+            final_world, rt_errs, avg_ms = self._run_episode(
+                world, rule_fn, scenario.max_ticks, source=compiled.source
+            )
             tick_latencies.append(avg_ms)
             if capture_replay and idx == 0:
                 replay_frames = final_world.frames
@@ -154,7 +176,9 @@ class RuleVerifier:
         cf_passes = 0
         for cf in scenario.counterfactuals:
             cf_world = cf.build_world(self.seeds[0])
-            cf_final, cf_errs, cf_ms = self._run_episode(cf_world, rule_fn, scenario.max_ticks)
+            cf_final, cf_errs, cf_ms = self._run_episode(
+                cf_world, rule_fn, scenario.max_ticks, source=compiled.source
+            )
             tick_latencies.append(cf_ms)
             if cf_errs:
                 physics_issues.extend([f"[{cf.name}] {e}" for e in cf_errs])
@@ -197,7 +221,9 @@ class RuleVerifier:
         # ---- Gate 4: Adversarial Balance & Anti-Exploit Stress Suite ----
         balance_issues: list[str] = []
         stress_world = scenario.build_stress_world(self.seeds[0])
-        stress_final, stress_errs, stress_ms = self._run_episode(stress_world, rule_fn, scenario.max_ticks)
+        stress_final, stress_errs, stress_ms = self._run_episode(
+            stress_world, rule_fn, scenario.max_ticks, source=compiled.source
+        )
         tick_latencies.append(stress_ms)
 
         if stress_errs:
@@ -218,12 +244,16 @@ class RuleVerifier:
             if "distracted" in gf.tags:
                 balance_issues.append("Range balance violation: distant guard was pulled across the entire map!")
 
-        # Gate balance credit on non-trivial positive progress so empty no-op rules cannot farm 0.55 reward!
+        # Gate balance credit on non-trivial positive progress & counterfactual precision (blocks unconditional trigger exploits!)
+        cf_all_failed = len(scenario.counterfactuals) > 0 and cf_passes == 0
+        if cf_all_failed and mean_pos > 0.0:
+            balance_issues.append("Unconditional trigger exploit: rule failed every single-factor counterfactual.")
         balance_ok = len(balance_issues) == 0 and physics_ok and mean_pos > 0.0
+        balance_score = 1.0 if balance_ok else (0.25 if (cf_all_failed and physics_ok and mean_pos > 0.0 and len(balance_issues) == 1) else 0.0)
         gate_balance = GateScore(
             "balance_anti_exploit",
             passed=balance_ok,
-            score=1.0 if balance_ok else 0.0,
+            score=balance_score,
             diagnostics=balance_issues if balance_issues else ([] if mean_pos > 0.0 else ["No emergent behavior executed (no-op)."]),
         )
 

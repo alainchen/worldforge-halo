@@ -91,10 +91,10 @@ Available `SafeWorldAPI` methods:
   `api.recent_events(event_type=None, lookback=2)`
     (e.g. `collision` events have `ev["actor_id"], ev["target_id"], ev["details"]["impact_speed"]`)
 - Bounded actuators:
-  `api.transform_zone(zone, add_tags=[...], remove_tags=[...], friction=None)` (updates shared world terrain substrate perceived by ALL autonomous ecosystem agents, e.g. freezing a river from `impassable_water` to `walkable_ice`)
+  `api.transform_zone(zone, add_tags=[...], remove_tags=[...], friction=None)` (updates shared world terrain substrate perceived by ALL autonomous ecosystem agents, e.g. `impassable_water`->`walkable_ice`, `dark_zone`->`lit_zone`, `blocked_path`/`solid_cover`, `smoke_zone`)
   `api.attach(child, parent)` (range <= 3.0, non-static; attached child follows parent each tick)
   `api.add_tag(e, tag)` / `api.remove_tag(e, tag)`
-    (allowed tags: lit, burning, wet, frozen, conductive, sliding, stunned, blinded, distracted, lured, triggered, collapsed, ignited, destroyed, fleeing, smoke, opaque, wind_driven, acoustic, alerted, flanked, tied)
+    (allowed tags: lit, burning, wet, frozen, conductive, sliding, stunned, blinded, distracted, lured, triggered, collapsed, ignited, destroyed, fleeing, smoke, opaque, wind_driven, acoustic, alerted, flanked, tied, walkable_ice, impassable_water, solid_cover, blocked_path, dark_zone, lit_zone, smoke_zone, hazard_zone, conductive_zone)
   `api.set_friction(e, friction)` (clamped [0.02, 5.0])
   `api.apply_impulse(e, dvx, dvy)` (mag <= 8.0)
   `api.move_toward(e, x, y, speed)` (speed <= 6.5)
@@ -105,8 +105,8 @@ Available `SafeWorldAPI` methods:
 Strict rules:
 - Use ONLY the listed methods above (do NOT invent methods like `api.stun()`, `api.destroy()`, `api.vx()`). Represent state changes via `api.add_tag(e, "<tag>")` (e.g. `"ignited"`, `"frozen"`, `"sliding"`, `"collapsed"`, `"stunned"`, `"blinded"`, `"lured"`, `"triggered"`, `"distracted"`) and attribute damage to the physical hazard source (e.g. `barrel`, `pillar`, `boulder`, `puddle`).
 - No `import`, no `while` loops, no `_`/`__` private attributes, no I/O or `print`.
-- NEVER hardcode entity IDs or fixed (x, y) positions (IDs are randomized per seed); query by `kind`/`tag`.
-- Check every prerequisite (`lit`, `cracked`, `frost_ready`, `armed`, `shock_ready`, `fire_ready`, `bow_ready`, proximity, LOS, collision speed) so counterfactuals preserve valid intermediate actions without false-firing final effects.
+- NEVER hardcode entity or zone IDs or fixed (x, y) positions (IDs are randomized per seed); query via `api.entities(kind=..., tag=...)` and `api.zones(kind=..., tag=...)`.
+- Check every prerequisite (`lit`, `cracked`, `frost_ready`, `armed`, `shock_ready`, `fire_ready`, `bow_ready`, `sling_ready`, proximity, LOS, collision speed) so counterfactuals preserve valid intermediate actions without false-firing final effects.
 - Do not deal friendly-fire damage or remove required tags prematurely (e.g., keep a torch `lit` so it can ignite targets).
 """
 

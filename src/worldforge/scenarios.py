@@ -1325,3 +1325,10 @@ SCENARIOS: dict[str, ScenarioSpec] = {
         naive_buggy_rule=_S07_BUGGY,
     ),
 }
+
+# Register expanded Train (T01-T14), Dev (D08-D10), and Sealed Test (X01-X08) suites
+from worldforge.scenarios_train import TRAIN_EXTRA_SCENARIOS as _TRAIN_EXTRA_SCENARIOS  # noqa: E402
+from worldforge.scenarios_eval import EVAL_EXTRA_SCENARIOS as _EVAL_EXTRA_SCENARIOS  # noqa: E402
+
+SCENARIOS.update(_TRAIN_EXTRA_SCENARIOS)
+SCENARIOS.update(_EVAL_EXTRA_SCENARIOS)

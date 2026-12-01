@@ -116,7 +116,12 @@ ALLOWED_RULE_TAGS = {
     "walkable_ice",
     "impassable_water",
     "solid_cover",
+    "blocked_path",
+    "dark_zone",
     "lit_zone",
+    "smoke_zone",
+    "hazard_zone",
+    "conductive_zone",
 }
 
 
@@ -566,7 +571,11 @@ class SafeWorldAPI:
             tags=clean_tags,
         )
         self._world.add_entity(ent)
-        self._world.log_event("spawn_effect", effect_id, details={"kind": kind, "radius": radius})
+        self._world.log_event(
+            "spawn_effect",
+            effect_id,
+            details={"kind": kind, "radius": radius, "tags": sorted(clean_tags)},
+        )
         return True
 
     def emit_event(

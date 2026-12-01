@@ -147,6 +147,29 @@ class WorldState:
                 return True
         return False
 
+    def is_blocked_by_barrier_zone(self, x: float, y: float) -> bool:
+        for z in self.zones.values():
+            if ("blocked_path" in z.tags or "solid_cover" in z.tags) and z.contains(x, y):
+                return True
+        return False
+
+    def has_zone_tag_at(self, x: float, y: float, tag: str, pad: float = 0.0) -> bool:
+        return any(tag in z.tags and z.contains(x, y, pad=pad) for z in self.zones.values())
+
+    def segment_intersects_zone_tag(
+        self, ax: float, ay: float, bx: float, by: float, tags: tuple[str, ...]
+    ) -> bool:
+        for z in self.zones.values():
+            if not any(t in z.tags for t in tags):
+                continue
+            for step in range(1, 12):
+                u = step / 12.0
+                px = ax + (bx - ax) * u
+                py = ay + (by - ay) * u
+                if z.contains(px, py):
+                    return True
+        return False
+
     def zone_friction_at(self, x: float, y: float, default_friction: float) -> tuple[float, bool]:
         """Return (effective_friction, on_walkable_ice) from shared world terrain zones."""
         eff = default_friction
@@ -210,6 +233,8 @@ class WorldState:
             proj_y = a.y + t * dy
             if math.hypot(ent.x - proj_x, ent.y - proj_y) <= ent.radius:
                 return False
+        if self.segment_intersects_zone_tag(a.x, a.y, b.x, b.y, ("solid_cover", "smoke_zone")):
+            return False
         return True
 
     def step_base_physics(self) -> None:
@@ -227,8 +252,8 @@ class WorldState:
             if not ent.alive or "stunned" in ent.tags:
                 continue
 
-            # Fleeing goblin runs toward designated retreat/camp point if panicked
-            if ent.kind == "goblin" and "fleeing" in ent.tags:
+            # Fleeing courier runs toward designated retreat/camp point if panicked
+            if "fleeing" in ent.tags and ent.meta.get("retreat_target") is not None:
                 retreat = ent.meta.get("retreat_target")
                 if retreat is not None:
                     rx, ry = retreat
@@ -239,8 +264,8 @@ class WorldState:
                         ent.vx = (dx / dist) * speed
                         ent.vy = (dy / dist) * speed
 
-            # Charging brute accelerates along its charge direction
-            if ent.kind == "brute" and "charging" in ent.tags:
+            # Charging heavy unit accelerates along its charge direction
+            if "charging" in ent.tags and ent.meta.get("charge_target") is not None:
                 target = ent.meta.get("charge_target")
                 if target is not None:
                     tx, ty = target
@@ -248,7 +273,7 @@ class WorldState:
                     dist = math.hypot(dx, dy)
                     if dist > 0.2:
                         accel = float(ent.meta.get("charge_accel", 10.0))
-                        # If sliding on ice (low friction), brute cannot steer well!
+                        # If sliding on ice (low friction), charger cannot steer well!
                         if "sliding" not in ent.tags:
                             ent.vx += (dx / dist) * accel * self.dt
                             ent.vy += (dy / dist) * accel * self.dt
@@ -288,8 +313,142 @@ class WorldState:
                         ent.vy = 0.0
                         self.log_event("ecology_goal_reached", ent.id)
 
-            # Wind advection for drifting gas/smoke clouds
-            if ent.kind == "smoke_cloud" and "wind_driven" in ent.tags:
+            # Autonomous light-sensitive night_stalker: lurks in dark_zone, flees to den_pos when lit_zone activates!
+            if ent.kind == "night_stalker" and "autonomous" in ent.tags:
+                den = ent.meta.get("den_pos")
+                lit_here = self.has_zone_tag_at(ent.x, ent.y, "lit_zone", pad=1.0)
+                if not lit_here and ent.meta.get("watch_zone_kind"):
+                    zk = ent.meta["watch_zone_kind"]
+                    lit_here = any(z.kind == zk and "lit_zone" in z.tags for z in self.zones.values())
+                if lit_here and den is not None:
+                    if "fled_light" not in ent.tags:
+                        ent.tags.add("fled_light")
+                        self.log_event("ecology_fled_light", ent.id)
+                    dx, dy = den[0] - ent.x, den[1] - ent.y
+                    dist = math.hypot(dx, dy)
+                    if dist > 0.55:
+                        spd = float(ent.meta.get("move_speed", 4.2))
+                        ent.vx = (dx / dist) * spd
+                        ent.vy = (dy / dist) * spd
+                    elif "retreated" not in ent.tags:
+                        ent.tags.add("retreated")
+                        ent.vx = 0.0
+                        ent.vy = 0.0
+                        self.log_event("ecology_retreated_to_den", ent.id)
+
+            # Autonomous fleeing villager: sprints to escape_goal unless caught by patrol_raider
+            if ent.kind == "villager" and "autonomous" in ent.tags and "caught" not in ent.tags:
+                esc = ent.meta.get("escape_goal")
+                if esc is not None:
+                    dx, dy = esc[0] - ent.x, esc[1] - ent.y
+                    dist = math.hypot(dx, dy)
+                    if dist > 0.55:
+                        spd = float(ent.meta.get("move_speed", 2.4))
+                        ent.vx = (dx / dist) * spd
+                        ent.vy = (dy / dist) * spd
+                    elif "escaped" not in ent.tags:
+                        ent.tags.add("escaped")
+                        ent.vx = 0.0
+                        ent.vy = 0.0
+                        self.log_event("ecology_escaped", ent.id)
+
+            # Autonomous patrol_raider: chases villager; blocked by shared blocked_path/solid_cover zones!
+            if ent.kind == "patrol_raider" and "autonomous" in ent.tags:
+                prey_role = ent.meta.get("chase_role", "villager")
+                prey_id = self.role_bindings.get(prey_role)
+                prey = self.entities.get(prey_id) if prey_id else None
+                if prey is not None and prey.alive and "escaped" not in prey.tags and "caught" not in prey.tags:
+                    dx, dy = prey.x - ent.x, prey.y - ent.y
+                    dist = math.hypot(dx, dy)
+                    if dist <= 1.15:
+                        prey.tags.add("caught")
+                        prey.vx = 0.0
+                        prey.vy = 0.0
+                        ent.vx = 0.0
+                        ent.vy = 0.0
+                        self.log_event("ecology_prey_caught", ent.id, prey.id)
+                    elif dist > 1e-6:
+                        spd = float(ent.meta.get("move_speed", 3.6))
+                        probe_x = ent.x + (dx / dist) * 0.7
+                        probe_y = ent.y + (dy / dist) * 0.7
+                        if not self.is_blocked_by_barrier_zone(probe_x, probe_y):
+                            ent.vx = (dx / dist) * spd
+                            ent.vy = (dy / dist) * spd
+                        else:
+                            ent.vx *= 0.2
+                            ent.vy *= 0.2
+                            if "blocked" not in ent.tags:
+                                ent.tags.add("blocked")
+                                self.log_event("ecology_pursuit_blocked", ent.id)
+
+            # Autonomous cautious scout: crosses open zone once watcher LOS is broken or watcher distracted/blinded
+            if ent.kind == "scout" and "autonomous" in ent.tags:
+                goal = ent.meta.get("ecology_goal")
+                if goal is not None:
+                    watcher_kinds = set(ent.meta.get("watcher_kinds", ["archer", "guard"]))
+                    watched = False
+                    for other in self.entities.values():
+                        if not other.alive or other.kind not in watcher_kinds or "hostile" not in other.tags:
+                            continue
+                        if "blinded" in other.tags or "distracted" in other.tags or "stunned" in other.tags:
+                            continue
+                        if self.has_line_of_sight(other.id, ent.id):
+                            watched = True
+                            break
+                    # Also require smoke_zone if watch_zone_kind is specified
+                    zk = ent.meta.get("watch_zone_kind")
+                    zone_obscured = True if not zk else any(
+                        z.kind == zk and ("smoke_zone" in z.tags or "solid_cover" in z.tags)
+                        for z in self.zones.values()
+                    )
+                    if not watched and zone_obscured:
+                        if "slipped_past" not in ent.tags:
+                            ent.tags.add("slipped_past")
+                            self.log_event("ecology_slipped_past", ent.id)
+                        dx, dy = goal[0] - ent.x, goal[1] - ent.y
+                        dist = math.hypot(dx, dy)
+                        if dist > 0.55:
+                            spd = float(ent.meta.get("move_speed", 3.8))
+                            ent.vx = (dx / dist) * spd
+                            ent.vy = (dy / dist) * spd
+                        elif "reached_goal" not in ent.tags:
+                            ent.tags.add("reached_goal")
+                            ent.vx = 0.0
+                            ent.vy = 0.0
+                            self.log_event("ecology_goal_reached", ent.id)
+                    else:
+                        ent.vx *= 0.2
+                        ent.vy *= 0.2
+
+            # Autonomous skittish herd: scatters to retreat_pos when an acoustic wave occurs within hearing range
+            if ent.kind == "herd" and "autonomous" in ent.tags:
+                retreat = ent.meta.get("retreat_pos")
+                trig_r = float(ent.meta.get("trigger_radius", 9.5))
+                if "scattered" not in ent.tags:
+                    heard = any(
+                        other.alive
+                        and ("acoustic" in other.tags or other.kind == "sound_wave")
+                        and ent.distance_to(other) <= trig_r
+                        for other in self.entities.values()
+                    )
+                    if heard:
+                        ent.tags.add("scattered")
+                        self.log_event("ecology_scattered", ent.id)
+                if "scattered" in ent.tags and retreat is not None:
+                    dx, dy = retreat[0] - ent.x, retreat[1] - ent.y
+                    dist = math.hypot(dx, dy)
+                    if dist > 0.55:
+                        spd = float(ent.meta.get("move_speed", 4.0))
+                        ent.vx = (dx / dist) * spd
+                        ent.vy = (dy / dist) * spd
+                    elif "reached_goal" not in ent.tags:
+                        ent.tags.add("reached_goal")
+                        ent.vx = 0.0
+                        ent.vy = 0.0
+                        self.log_event("ecology_goal_reached", ent.id)
+
+            # Wind advection for drifting clouds/sparks/embers
+            if "wind_driven" in ent.tags:
                 ent.vx = self.wind[0]
                 ent.vy = self.wind[1]
 
@@ -301,18 +460,24 @@ class WorldState:
                 continue
 
             eff_friction, on_ice = self.zone_friction_at(ent.x, ent.y, ent.friction)
-            if on_ice and ent.kind == "brute" and "charging" in ent.tags and "sliding" not in ent.tags:
+            if on_ice and "charging" in ent.tags and "sliding" not in ent.tags:
                 ent.tags.add("sliding")
                 self.log_event("tag_added", ent.id, details={"tag": "sliding"})
 
             next_x = ent.x + ent.vx * self.dt
             next_y = ent.y + ent.vy * self.dt
-            # Non-flying grounded actors respect impassable_water zones (except charging brutes crossing shallow ford if configured)
-            if (
+            # Grounded actors respect impassable_water & blocked_path barrier zones
+            blocked_water = (
                 ent.kind == "scavenger"
                 and self.is_blocked_by_impassable_zone(next_x, next_y)
                 and not self.is_blocked_by_impassable_zone(ent.x, ent.y)
-            ):
+            )
+            blocked_barrier = (
+                ent.kind == "patrol_raider"
+                and self.is_blocked_by_barrier_zone(next_x, next_y)
+                and not self.is_blocked_by_barrier_zone(ent.x, ent.y)
+            )
+            if blocked_water or blocked_barrier:
                 ent.vx = 0.0
                 ent.vy = 0.0
             else:
@@ -321,7 +486,7 @@ class WorldState:
 
             # Exponential-like linear drag using shared terrain friction
             damp = max(0.0, 1.0 - eff_friction * self.dt)
-            if "charging" not in ent.tags and ent.kind != "smoke_cloud":
+            if "charging" not in ent.tags and "wind_driven" not in ent.tags:
                 ent.vx *= damp
                 ent.vy *= damp
             elif "sliding" in ent.tags:
