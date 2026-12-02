@@ -115,7 +115,8 @@ def cmd_eval(
             if outcome.done:
                 break
         grade = halo_env._grade_episode(traj)
-        last_res = traj["info"].get("last_result")
+        info_bag = traj["info"] if isinstance(traj, dict) else traj.info
+        last_res = info_bag.get("last_result")
         passed = bool(last_res.passed_all) if last_res is not None else False
         if passed:
             pass_count += 1
@@ -127,7 +128,7 @@ def cmd_eval(
                 "reward": grade.reward,
                 "objective": grade.objective,
                 "shaping": grade.shaping,
-                "turns_used": traj["info"].get("turns_used", 0),
+                "turns_used": info_bag.get("turns_used", 0),
             }
         )
 
