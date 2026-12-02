@@ -261,3 +261,76 @@ def run_dev_eval(
     )
     volume.commit()
     return res
+
+
+@app.function(
+    image=image,
+    gpu="H100",
+    volumes={"/mnt/halo": volume},
+    timeout=3600,
+)
+def run_q2_ablation(
+    model_id: str = "Qwen/Qwen2.5-Coder-7B-Instruct",
+    adapter_name: str = "worldforge-sft-qwen25-7b-v2",
+    split: str = "dev",
+    group_size: int = 4,
+    temperature: float = 0.7,
+) -> dict:
+    """Q2 Ablation: Specific Simulator Diagnostics vs Generic Retry on same H100 & adapter (greedy + G=4)."""
+    wf_dir = _sync_repo()
+    adapter_dir = f"/mnt/halo/checkpoints/{adapter_name}" if adapter_name else None
+    if adapter_dir and not (Path(adapter_dir) / "adapter_config.json").exists():
+        ckpts = sorted(Path(adapter_dir).glob("checkpoint-*"), key=lambda p: int(p.name.split("-")[-1]))
+        if ckpts:
+            adapter_dir = str(ckpts[-1])
+
+    out_dir = Path(f"/mnt/halo/outputs/q2_ablation_{adapter_name or 'base'}")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    env["PYTHONPATH"] = f"{wf_dir / 'src'}:/workspace"
+
+    results: dict = {"model_id": model_id, "adapter_dir": adapter_dir, "split": split}
+
+    # 1. Greedy (temp=0.0, G=1) — runs BOTH Mode A (Diagnostic) and Mode B (Generic) in one model load
+    greedy_sum = out_dir / "q2_greedy_summary.json"
+    cmd_greedy = [
+        "python",
+        str(wf_dir / "scripts/local_rollout_eval.py"),
+        "--model", model_id,
+        "--split", split,
+        "--temperature", "0.0",
+        "--group-size", "1",
+        "--max-new-tokens", "640",
+        "--no-4bit",
+        "--output", str(out_dir / "q2_greedy_rollouts.jsonl"),
+        "--summary-json", str(greedy_sum),
+    ]
+    if adapter_dir:
+        cmd_greedy.extend(["--adapter", adapter_dir])
+    print("\n=== Q2 Ablation [1/2]: Greedy (temp=0.0, G=1) — Diagnostic vs Generic ===", flush=True)
+    subprocess.run(cmd_greedy, env=env, cwd=str(wf_dir), check=True)
+    results["greedy"] = json.loads(greedy_sum.read_text(encoding="utf-8"))
+
+    # 2. Sampled (temp=0.7, G=4) — runs BOTH Mode A (Diagnostic) and Mode B (Generic) in one model load
+    samp_sum = out_dir / f"q2_t{temperature}_g{group_size}_summary.json"
+    cmd_samp = [
+        "python",
+        str(wf_dir / "scripts/local_rollout_eval.py"),
+        "--model", model_id,
+        "--split", split,
+        "--temperature", str(temperature),
+        "--group-size", str(group_size),
+        "--max-new-tokens", "640",
+        "--no-4bit",
+        "--output", str(out_dir / f"q2_t{temperature}_g{group_size}_rollouts.jsonl"),
+        "--summary-json", str(samp_sum),
+    ]
+    if adapter_dir:
+        cmd_samp.extend(["--adapter", adapter_dir])
+    print(f"\n=== Q2 Ablation [2/2]: Sampled (temp={temperature}, G={group_size}) — Diagnostic vs Generic ===", flush=True)
+    subprocess.run(cmd_samp, env=env, cwd=str(wf_dir), check=True)
+    results["sampled"] = json.loads(samp_sum.read_text(encoding="utf-8"))
+
+    (out_dir / "q2_full_report.json").write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")
+    volume.commit()
+    return results

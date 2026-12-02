@@ -19,6 +19,8 @@ from worldforge.scenarios import (
     first_damage_tick,
     first_event_tick,
     first_tag_tick,
+    is_smoke_entity,
+    is_wind_smoke_event,
     role_entity,
     verify_temporal_chain,
 )
@@ -1350,15 +1352,10 @@ def _t11_stress(seed: int) -> WorldState:
 
 
 def _t11_check_pos(w: WorldState) -> tuple[float, list[str]]:
-    t_smk = first_event_tick(
-        w,
-        lambda ev: ev.event_type == "spawn_effect"
-        and ev.details.get("kind") == "smoke_cloud"
-        and "wind_driven" in ev.details.get("tags", []),
-    )
+    t_smk = first_event_tick(w, is_wind_smoke_event)
     f1, i1 = verify_temporal_chain(
         [
-            ("wind-driven opaque smoke_cloud spawned from damp_moss", t_smk, False),
+            ("wind-driven opaque smoke cloud spawned from damp_moss", t_smk, False),
             ("archer blinded once smoke reaches courtyard LOS", first_tag_tick(w, "archer", "blinded"), True),
         ]
     )
@@ -1383,7 +1380,7 @@ def _t11_check_cf_no_fire(w: WorldState) -> tuple[bool, list[str]]:
 
 def _t11_check_cf_no_wind(w: WorldState) -> tuple[bool, list[str]]:
     issues: list[str] = []
-    if not any(e.kind == "smoke_cloud" for e in w.entities.values()):
+    if not any(is_smoke_entity(e, require_wind=True) for e in w.entities.values()):
         issues.append("Intermediate behavior lost: damp_moss should still spawn smoke upwind when wind=0.")
     if "smoke_zone" in w.zones[w.role_bindings["courtyard"]].tags:
         issues.append("False positive: courtyard marked smoke_zone despite zero wind.")

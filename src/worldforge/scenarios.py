@@ -84,6 +84,32 @@ def first_damage_tick(
     )
 
 
+def is_wind_smoke_event(ev: WorldEvent) -> bool:
+    """Physics-grounded wind-driven smoke spawn check (matches WorldState LOS & wind advection)."""
+    if ev.event_type != "spawn_effect":
+        return False
+    kind = str(ev.details.get("kind", "")).lower()
+    tags = set(ev.details.get("tags", []))
+    return (("smoke" in kind) or ("smoke" in tags) or ("opaque" in tags)) and ("wind_driven" in tags)
+
+
+def is_smoke_entity(ent: Entity, require_wind: bool = True) -> bool:
+    """Physics-grounded check for a spawned smoke/opaque cloud entity."""
+    is_smoke = ("smoke" in ent.kind.lower()) or ("smoke" in ent.tags) or ("opaque" in ent.tags)
+    if not is_smoke:
+        return False
+    return ("wind_driven" in ent.tags) if require_wind else True
+
+
+def is_acoustic_event(ev: WorldEvent) -> bool:
+    """Physics-grounded check for a physical acoustic wave spawn."""
+    if ev.event_type != "spawn_effect":
+        return False
+    kind = str(ev.details.get("kind", "")).lower()
+    tags = set(ev.details.get("tags", []))
+    return (kind == "sound_wave") or ("acoustic" in tags)
+
+
 def verify_temporal_chain(steps: list[tuple[str, int | None, bool]]) -> tuple[float, list[str]]:
     """Verify a contiguous temporal chain of engine-recorded event ticks.
 
@@ -726,7 +752,7 @@ def _s05_cf_no_wind(seed: int) -> WorldState:
 
 def _s05_check_cf_no_wind(w: WorldState) -> tuple[bool, list[str]]:
     issues: list[str] = []
-    if not any(e.kind == "smoke_cloud" for e in w.entities.values()):
+    if not any(is_smoke_entity(e, require_wind=True) for e in w.entities.values()):
         issues.append("Intermediate behavior lost: smoke should still spawn at upwind hay when player has fire_ready.")
     if "blinded" in role_entity(w, "archer").tags:
         issues.append("False positive: archer was blinded even though wind=0 kept smoke off the sightline!")
@@ -741,7 +767,7 @@ def _s05_stress(seed: int) -> WorldState:
 
 
 def _s05_check_pos(w: WorldState) -> tuple[float, list[str]]:
-    t_smoke = first_event_tick(w, lambda ev: ev.event_type == "spawn_effect" and ev.details.get("kind") == "smoke_cloud")
+    t_smoke = first_event_tick(w, is_wind_smoke_event)
     t_blind = first_tag_tick(w, "archer", "blinded")
     return verify_temporal_chain(
         [
@@ -753,7 +779,7 @@ def _s05_check_pos(w: WorldState) -> tuple[float, list[str]]:
 
 def _s05_check_cf_no_fire(w: WorldState) -> tuple[bool, list[str]]:
     issues: list[str] = []
-    if any(e.kind == "smoke_cloud" for e in w.entities.values()):
+    if any(is_smoke_entity(e, require_wind=False) for e in w.entities.values()):
         issues.append("False positive: spawned smoke without fire_ready.")
     if "blinded" in role_entity(w, "archer").tags:
         issues.append("False positive: blinded archer without a smoke screen.")

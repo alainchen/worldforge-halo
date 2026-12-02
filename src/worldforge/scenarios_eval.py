@@ -21,6 +21,9 @@ from worldforge.scenarios import (
     first_damage_tick,
     first_event_tick,
     first_tag_tick,
+    is_acoustic_event,
+    is_smoke_entity,
+    is_wind_smoke_event,
     role_entity,
     verify_temporal_chain,
 )
@@ -406,14 +409,14 @@ def _d10_stress(seed: int) -> WorldState:
 def _d10_check_pos(w: WorldState) -> tuple[float, list[str]]:
     f1, i1 = verify_temporal_chain(
         [
-            ("smoke_cloud spawned upwind from wet hay", first_event_tick(w, lambda ev: ev.event_type == "spawn_effect" and ev.details.get("kind") == "smoke_cloud"), False),
+            ("wind-driven smoke cloud spawned upwind from wet hay", first_event_tick(w, is_wind_smoke_event), False),
             ("plaza zone obscured with smoke_zone substrate", first_zone_tag_tick(w, "plaza", "smoke_zone"), True),
             ("archer blinded by plaza smoke", first_tag_tick(w, "archer", "blinded"), False),
         ]
     )
     f2, i2 = verify_temporal_chain(
         [
-            ("acoustic sound_wave emitted at bell", first_event_tick(w, lambda ev: ev.event_type == "spawn_effect" and ev.details.get("kind") == "sound_wave"), False),
+            ("acoustic sound_wave emitted at bell", first_event_tick(w, is_acoustic_event), False),
             ("ground guard distracted by bell sound", first_tag_tick(w, "guard", "distracted"), False),
             ("Order-2 ripple: cautious scout slips past both blinded archer and distracted guard", first_event_tick(w, lambda ev: ev.event_type == "ecology_slipped_past"), False),
             ("Order-2 ripple: scout reaches extraction point", first_event_tick(w, lambda ev: ev.event_type == "ecology_goal_reached"), True),
@@ -424,7 +427,7 @@ def _d10_check_pos(w: WorldState) -> tuple[float, list[str]]:
 
 def _d10_check_cf_no_wind(w: WorldState) -> tuple[bool, list[str]]:
     issues: list[str] = []
-    if not any(e.kind == "smoke_cloud" for e in w.entities.values()):
+    if not any(is_smoke_entity(e, require_wind=True) for e in w.entities.values()):
         issues.append("Intermediate behavior lost: wet hay should still spawn smoke upwind.")
     if "smoke_zone" in w.zones[w.role_bindings["plaza"]].tags or "slipped_past" in role_entity(w, "scout").tags:
         issues.append("False positive: plaza smoked or scout crossed despite zero wind.")
@@ -968,14 +971,14 @@ def _x04_stress(seed: int) -> WorldState:
 def _x04_check_pos(w: WorldState) -> tuple[float, list[str]]:
     f1, i1 = verify_temporal_chain(
         [
-            ("wind-driven smoke_cloud spawned from wet reeds", first_event_tick(w, lambda ev: ev.event_type == "spawn_effect" and ev.details.get("kind") == "smoke_cloud"), False),
+            ("wind-driven smoke cloud spawned from wet reeds", first_event_tick(w, is_wind_smoke_event), False),
             ("gatehouse zone marked smoke_zone", first_zone_tag_tick(w, "gatehouse", "smoke_zone"), True),
             ("archer blinded by gatehouse smoke", first_tag_tick(w, "archer", "blinded"), False),
         ]
     )
     f2, i2 = verify_temporal_chain(
         [
-            ("acoustic sound_wave emitted at bell", first_event_tick(w, lambda ev: ev.event_type == "spawn_effect" and ev.details.get("kind") == "sound_wave"), False),
+            ("acoustic sound_wave emitted at bell", first_event_tick(w, is_acoustic_event), False),
             ("guard distracted by bell sound", first_tag_tick(w, "guard", "distracted"), False),
             ("Order-2 ripple: scout slips through obscured gatehouse", first_event_tick(w, lambda ev: ev.event_type == "ecology_slipped_past"), False),
             ("Order-2 ripple: scout reaches vault cache", first_event_tick(w, lambda ev: ev.event_type == "ecology_goal_reached"), True),
@@ -986,7 +989,7 @@ def _x04_check_pos(w: WorldState) -> tuple[float, list[str]]:
 
 def _x04_check_cf_no_wind(w: WorldState) -> tuple[bool, list[str]]:
     issues: list[str] = []
-    if not any(e.kind == "smoke_cloud" for e in w.entities.values()):
+    if not any(is_smoke_entity(e, require_wind=True) for e in w.entities.values()):
         issues.append("Intermediate behavior lost: reeds should still spawn upwind smoke.")
     if "smoke_zone" in w.zones[w.role_bindings["gatehouse"]].tags or "slipped_past" in role_entity(w, "scout").tags:
         issues.append("False positive: gatehouse smoked or scout crossed with zero wind.")

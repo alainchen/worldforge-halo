@@ -97,7 +97,11 @@ def run_mode(
     temperature: float,
     generic_feedback_only: bool,
     seeds: tuple[int, ...] = (11, 29, 47),
+    rng_seed: int = 42,
 ) -> tuple[list[dict], dict]:
+    torch.manual_seed(rng_seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(rng_seed)
     verifier = RuleVerifier(seeds=seeds)
     records = []
     total_t1_pass = 0
