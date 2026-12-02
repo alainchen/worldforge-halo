@@ -334,3 +334,237 @@ def run_q2_ablation(
     (out_dir / "q2_full_report.json").write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")
     volume.commit()
     return results
+
+
+@app.function(
+    image=image,
+    gpu="H100",
+    volumes={"/mnt/halo": volume},
+    timeout=3 * 3600,
+)
+def run_icl_and_iterative_grpo(
+    model_id: str = "Qwen/Qwen2.5-Coder-7B-Instruct",
+    sft_adapter_name: str = "worldforge-sft-qwen25-7b-v2",
+    output_prefix: str = "worldforge-grpo-qwen25-7b",
+    rounds: int = 1,
+    group_size: int = 4,
+    temperature: float = 0.85,
+    lr: float = 2.0e-5,
+    kl_beta: float = 0.04,
+    epochs: float = 1.0,
+    run_icl_baseline: bool = True,
+) -> dict:
+    """Step 1 Full Scientific Pipeline on Modal 1x H100 (Official Halo 1.3.0):
+      [A] Base + 3-Shot Train-Only ICL Baseline on Unseen Unhinted Dev (closes 'API syntax' critique)
+      [B] Merge Halo SFT LoRA -> Base for exact SFT reference policy (live k3 KL via PEFT disable_adapter)
+      [C] Round 1..R: Collect 2-Turn Train-Only On-Policy Rollouts (T1 + T2 Repair with anti-copy shaping)
+          -> Train Official Halo 1.3.0 OfflineGRPOTrainer (`scripts/training/grpo/offline.py`, `loss_type: dapo`)
+          -> Evaluate Greedy (temp=0.0) & Sampled (temp=0.7, G=4) on Unseen Unhinted Dev!
+    """
+    wf_dir = _sync_repo()
+    env = dict(os.environ)
+    env["PYTHONPATH"] = f"{wf_dir / 'src'}:/workspace"
+
+    out_root = Path(f"/mnt/halo/outputs/{output_prefix}")
+    out_root.mkdir(parents=True, exist_ok=True)
+    report: dict = {
+        "model_id": model_id,
+        "sft_adapter_name": sft_adapter_name,
+        "rounds": rounds,
+        "lr": lr,
+        "kl_beta": kl_beta,
+    }
+
+    # --- [A] Base + 3-Shot ICL Baseline ---
+    if run_icl_baseline:
+        print("\n=== [A] Running Base + 3-Shot Train-Only ICL Baseline on Unseen Unhinted Dev ===", flush=True)
+        icl_sum = out_root / "base_3shot_icl_dev.json"
+        cmd_icl = [
+            "python",
+            str(wf_dir / "scripts/local_rollout_eval.py"),
+            "--model", model_id,
+            "--split", "dev",
+            "--temperature", "0.0",
+            "--group-size", "1",
+            "--few-shot", "3",
+            "--max-new-tokens", "640",
+            "--no-4bit",
+            "--skip-generic",
+            "--output", str(out_root / "base_3shot_icl_dev.jsonl"),
+            "--summary-json", str(icl_sum),
+        ]
+        subprocess.run(cmd_icl, env=env, cwd=str(wf_dir), check=True)
+        report["base_3shot_icl_dev"] = json.loads(icl_sum.read_text(encoding="utf-8"))
+        volume.commit()
+
+    # --- [B] Merge Halo SFT adapter into standalone base dir (exact SFT reference anchor for Halo GRPO) ---
+    sft_dir = Path(f"/mnt/halo/checkpoints/{sft_adapter_name}")
+    if not (sft_dir / "adapter_config.json").exists():
+        ckpts = sorted(sft_dir.glob("checkpoint-*"), key=lambda p: int(p.name.split("-")[-1]))
+        if not ckpts:
+            raise FileNotFoundError(f"No SFT adapter found under {sft_dir}")
+        sft_dir = ckpts[-1]
+
+    merged_sft_dir = Path(f"/mnt/halo/checkpoints/{sft_adapter_name}-merged")
+    if not (merged_sft_dir / "config.json").exists():
+        print(f"\n=== [B] Merging Halo SFT LoRA ({sft_dir}) -> {merged_sft_dir} ===", flush=True)
+        merge_code = f"""
+import torch
+from peft import PeftModel
+from transformers import AutoModelForCausalLM, AutoTokenizer
+tok = AutoTokenizer.from_pretrained({model_id!r})
+base = AutoModelForCausalLM.from_pretrained({model_id!r}, torch_dtype=torch.bfloat16, device_map="cpu")
+merged = PeftModel.from_pretrained(base, {str(sft_dir)!r}).merge_and_unload()
+merged.save_pretrained({str(merged_sft_dir)!r}, safe_serialization=True)
+tok.save_pretrained({str(merged_sft_dir)!r})
+print("Merged SFT checkpoint saved successfully.")
+"""
+        subprocess.run(["python", "-c", merge_code], env=env, check=True)
+        volume.commit()
+    else:
+        print(f"\n=== [B] Reusing merged Halo SFT checkpoint at {merged_sft_dir} ===", flush=True)
+
+    current_policy_dir = str(merged_sft_dir)
+    report["round_results"] = []
+
+    # --- [C] Iterative 2-Turn Rollout Collection -> Official Halo 1.3.0 DAPO/GRPO ---
+    for r_idx in range(1, rounds + 1):
+        round_tag = f"{output_prefix}-r{r_idx}"
+        rollout_jsonl = out_root / f"round{r_idx}_train_grpo.jsonl"
+        rollout_stats_json = out_root / f"round{r_idx}_rollout_stats.json"
+        grpo_ckpt_dir = Path(f"/mnt/halo/checkpoints/{round_tag}")
+
+        print(f"\n=== [C.{r_idx}.1] Collecting 2-Turn On-Policy Train Rollouts (Round {r_idx}) ===", flush=True)
+        cmd_collect = [
+            "python",
+            str(wf_dir / "scripts/collect_grpo_rollouts.py"),
+            "--model", current_policy_dir,
+            "--output", str(rollout_jsonl),
+            "--stats-json", str(rollout_stats_json),
+            "--group-size", str(group_size),
+            "--temperature", str(temperature),
+            "--max-new-tokens", "640",
+            "--batch-size", "16",
+            "--seed", str(42 + r_idx * 100),
+        ]
+        subprocess.run(cmd_collect, env=env, cwd=str(wf_dir), check=True)
+        rollout_stats = json.loads(rollout_stats_json.read_text(encoding="utf-8"))
+        volume.commit()
+
+        # Build exact Halo 1.3.0 OfflineGRPOConfig YAML
+        cfg_path = out_root / f"halo_offline_grpo_r{r_idx}.yaml"
+        cfg_path.write_text(
+            f"""model_name_or_path: {current_policy_dir}
+dataset:
+  - {rollout_jsonl}
+test_size: 0.05
+loss_type: dapo
+advantage_method: z_norm
+policy_gradient_formulation: prob_weighted
+kl_beta: {kl_beta}
+min_log_prob: -3.0
+initial_min_log_prob: -0.5
+drop_degenerate_groups: true
+use_chunked_grpo_logprobs: true
+use_peft: true
+lora_r: 32
+lora_alpha: 64
+lora_target_modules:
+  - q_proj
+  - k_proj
+  - v_proj
+  - o_proj
+  - gate_proj
+  - up_proj
+  - down_proj
+per_device_train_batch_size: 2
+per_device_eval_batch_size: 2
+gradient_accumulation_steps: 4
+num_train_epochs: {epochs}
+learning_rate: {lr}
+weight_decay: 0.01
+lr_scheduler_type: cosine
+warmup_steps: 0.08
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+max_prompt_length: 2560
+max_completion_length: 768
+output_dir: {grpo_ckpt_dir}
+overwrite_output_dir: true
+eval_strategy: "no"
+save_strategy: epoch
+save_total_limit: 2
+save_only_model: true
+generate_eval_examples: false
+logging_steps: 1
+logging_first_step: true
+report_to: none
+remove_unused_columns: false
+""",
+            encoding="utf-8",
+        )
+
+        print(f"\n=== [C.{r_idx}.2] Launching Official Halo 1.3.0 OfflineGRPOTrainer (DAPO, Round {r_idx}) on 1x H100 ===", flush=True)
+        cmd_grpo = ["python", "/workspace/scripts/training/grpo/offline.py", str(cfg_path)]
+        print("CMD:", " ".join(cmd_grpo), flush=True)
+        subprocess.run(cmd_grpo, env=env, cwd="/workspace", check=True)
+        volume.commit()
+
+        # Resolve saved GRPO LoRA adapter
+        grpo_adapter = grpo_ckpt_dir
+        if not (grpo_adapter / "adapter_config.json").exists():
+            ckpts = sorted(grpo_ckpt_dir.glob("checkpoint-*"), key=lambda p: int(p.name.split("-")[-1]))
+            if ckpts:
+                grpo_adapter = ckpts[-1]
+
+        print(f"\n=== [C.{r_idx}.3] Post-Halo-GRPO Round {r_idx} Evaluation on Unseen Unhinted Dev (Greedy + G=4) ===", flush=True)
+        dev_greedy = _run_eval_in_container(
+            wf_dir,
+            current_policy_dir,
+            adapter_dir=str(grpo_adapter),
+            out_json=str(out_root / f"grpo_r{r_idx}_dev_greedy.json"),
+            temperature=0.0,
+            num_samples=1,
+        )
+        dev_g4 = _run_eval_in_container(
+            wf_dir,
+            current_policy_dir,
+            adapter_dir=str(grpo_adapter),
+            out_json=str(out_root / f"grpo_r{r_idx}_dev_g4.json"),
+            temperature=0.7,
+            num_samples=4,
+        )
+
+        report["round_results"].append(
+            {
+                "round": r_idx,
+                "rollout_stats": rollout_stats,
+                "grpo_adapter": str(grpo_adapter),
+                "dev_greedy": dev_greedy,
+                "dev_g4": dev_g4,
+            }
+        )
+
+        # If more rounds remain, merge Round r adapter to become Round r+1 base policy
+        if r_idx < rounds:
+            next_merged = Path(f"/mnt/halo/checkpoints/{round_tag}-merged")
+            merge_r = f"""
+import torch
+from peft import PeftModel
+from transformers import AutoModelForCausalLM, AutoTokenizer
+tok = AutoTokenizer.from_pretrained({current_policy_dir!r})
+base = AutoModelForCausalLM.from_pretrained({current_policy_dir!r}, torch_dtype=torch.bfloat16, device_map="cpu")
+merged = PeftModel.from_pretrained(base, {str(grpo_adapter)!r}).merge_and_unload()
+merged.save_pretrained({str(next_merged)!r}, safe_serialization=True)
+tok.save_pretrained({str(next_merged)!r})
+"""
+            subprocess.run(["python", "-c", merge_r], env=env, check=True)
+            current_policy_dir = str(next_merged)
+        volume.commit()
+
+    (out_root / "step1_grpo_full_report.json").write_text(
+        json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+    volume.commit()
+    return report

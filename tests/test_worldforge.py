@@ -298,6 +298,28 @@ def on_tick(api):
         self.assertEqual(metrics["outcome/order2_passed"], 1.0)
         self.assertEqual(metrics["outcome/gate_multi_seed_causality"], 1.0)
 
+    def test_few_shot_icl_exemplars_strictly_train_only(self) -> None:
+        import ast
+
+        scripts_dir = Path(__file__).resolve().parents[1] / "scripts"
+        # Syntax-check new rollout collector and modal launcher cleanly without requiring torch/modal locally
+        for name in ("collect_grpo_rollouts.py", "local_rollout_eval.py", "modal_launch_halo.py"):
+            src = (scripts_dir / name).read_text(encoding="utf-8")
+            ast.parse(src, filename=name)
+
+        # Verify FEW_SHOT_TRAIN_IDS in local_rollout_eval.py are strictly train-split scenarios
+        eval_src = (scripts_dir / "local_rollout_eval.py").read_text(encoding="utf-8")
+        tree = ast.parse(eval_src)
+        few_shot_ids: list[str] = []
+        for node in tree.body:
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "FEW_SHOT_TRAIN_IDS":
+                assert isinstance(node.value, ast.Tuple)
+                few_shot_ids = [elt.value for elt in node.value.elts if isinstance(elt, ast.Constant)]
+        self.assertEqual(len(few_shot_ids), 3)
+        for sid in few_shot_ids:
+            self.assertIn(sid, HANDCRAFTED_SCENARIOS)
+            self.assertEqual(HANDCRAFTED_SCENARIOS[sid].split, "train")
+
 
 if __name__ == "__main__":
     unittest.main()

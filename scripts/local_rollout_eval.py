@@ -20,8 +20,27 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from worldforge.halo_env import SYSTEM_PROMPT, build_scenario_prompt, compute_episode_reward
-from worldforge.scenarios import SCENARIOS
+from worldforge.scenarios import HANDCRAFTED_SCENARIOS, SCENARIOS
 from worldforge.verifier import RuleVerifier
+
+# Strictly Train-only diverse exemplars for Few-Shot ICL baseline (zero Dev/Test leakage)
+FEW_SHOT_TRAIN_IDS: tuple[str, ...] = (
+    "S01_torch_goblin_courier",
+    "T08_frozen_ford_supply_mule",
+    "T14_bell_echo_herd_scatter",
+)
+
+
+def build_few_shot_prefix(num_shots: int) -> list[dict[str, str]]:
+    if num_shots <= 0:
+        return []
+    msgs: list[dict[str, str]] = []
+    for sid in FEW_SHOT_TRAIN_IDS[:num_shots]:
+        spec = HANDCRAFTED_SCENARIOS[sid]
+        assert spec.split == "train", f"Leakage blocked in few-shot prefix: {sid}"
+        msgs.append({"role": "user", "content": build_scenario_prompt(spec)})
+        msgs.append({"role": "assistant", "content": spec.reference_rule})
+    return msgs
 
 
 def load_model(model_id: str, load_in_4bit: bool, adapter_path: str | None = None):
@@ -98,11 +117,13 @@ def run_mode(
     generic_feedback_only: bool,
     seeds: tuple[int, ...] = (11, 29, 47),
     rng_seed: int = 42,
+    few_shot: int = 0,
 ) -> tuple[list[dict], dict]:
     torch.manual_seed(rng_seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(rng_seed)
     verifier = RuleVerifier(seeds=seeds)
+    shot_prefix = build_few_shot_prefix(few_shot)
     records = []
     total_t1_pass = 0
     total_t2_fix = 0
@@ -121,6 +142,7 @@ def run_mode(
             {
                 "messages": [
                     {"role": "system", "content": SYSTEM_PROMPT},
+                    *shot_prefix,
                     {"role": "user", "content": prompt},
                 ],
                 "turns": [],
@@ -235,6 +257,7 @@ def main() -> int:
     parser.add_argument("--no-4bit", dest="load_in_4bit", action="store_false")
     parser.add_argument("--skip-generic", action="store_true", help="Skip Mode B generic-feedback ablation")
     parser.add_argument("--only-generic", action="store_true", help="Run ONLY Mode B generic-feedback ablation")
+    parser.add_argument("--few-shot", type=int, default=0, help="Prepend N Train-only ICL exemplars (0..3)")
     parser.add_argument("--output", default="outputs/local_rollouts.jsonl")
     parser.add_argument("--summary-json", default=None, help="Optional path to save compact JSON summary")
     args = parser.parse_args()
@@ -246,20 +269,45 @@ def main() -> int:
     tokenizer, model = load_model(args.model, load_in_4bit=args.load_in_4bit, adapter_path=args.adapter)
 
     all_records: list[dict] = []
-    summary_payload: dict = {"model": args.model, "adapter": args.adapter, "split": args.split}
+    summary_payload: dict = {
+        "model": args.model,
+        "adapter": args.adapter,
+        "split": args.split,
+        "few_shot": args.few_shot,
+    }
 
     if not args.only_generic:
-        print(f"\n=== Mode A: Specific Simulator Diagnostics (split={args.split}, temp={args.temperature}, G={args.group_size}) ===", flush=True)
+        print(
+            f"\n=== Mode A: Specific Simulator Diagnostics (split={args.split}, temp={args.temperature}, G={args.group_size}, shots={args.few_shot}) ===",
+            flush=True,
+        )
         diag_records, diag_sum = run_mode(
-            tokenizer, model, args.split, args.group_size, args.max_new_tokens, args.temperature, generic_feedback_only=False
+            tokenizer,
+            model,
+            args.split,
+            args.group_size,
+            args.max_new_tokens,
+            args.temperature,
+            generic_feedback_only=False,
+            few_shot=args.few_shot,
         )
         all_records.extend(diag_records)
         summary_payload["diagnostic"] = diag_sum
 
     if not args.skip_generic:
-        print(f"\n=== Mode B: Generic Retry Ablation (Q2, split={args.split}, temp={args.temperature}, G={args.group_size}) ===", flush=True)
+        print(
+            f"\n=== Mode B: Generic Retry Ablation (Q2, split={args.split}, temp={args.temperature}, G={args.group_size}, shots={args.few_shot}) ===",
+            flush=True,
+        )
         gen_records, gen_sum = run_mode(
-            tokenizer, model, args.split, args.group_size, args.max_new_tokens, args.temperature, generic_feedback_only=True
+            tokenizer,
+            model,
+            args.split,
+            args.group_size,
+            args.max_new_tokens,
+            args.temperature,
+            generic_feedback_only=True,
+            few_shot=args.few_shot,
         )
         all_records.extend(gen_records)
         summary_payload["generic"] = gen_sum
