@@ -13,7 +13,7 @@ from worldforge.halo_env import (
     compute_episode_reward,
     export_halo_jsonl,
 )
-from worldforge.scenarios import SCENARIOS
+from worldforge.scenarios import HANDCRAFTED_SCENARIOS, SCENARIOS
 from worldforge.verifier import RuleVerifier
 
 EMPTY_NOOP_RULE = "```python\ndef on_tick(api):\n    pass\n```"
@@ -44,15 +44,16 @@ def cmd_demo() -> int:
     return 0 if done2 and r2 >= 0.899 else 1
 
 
-def cmd_calibrate_rewards() -> int:
+def cmd_calibrate_rewards(handcrafted_only: bool = False) -> int:
     """Calibrate reward ordering: empty < partial < Turn-2 pass (0.900) < Turn-1 pass (1.000)."""
     verifier = RuleVerifier()
     all_ok = True
+    target_map = HANDCRAFTED_SCENARIOS if handcrafted_only else SCENARIOS
     print(
-        f"{'Scenario':<30} | {'Empty':>6} | {'Buggy':>6} | {'Partial':>7} | {'T2-Pass':>7} | {'T1-Pass':>7} | Order"
+        f"{'Scenario':<38} | {'Empty':>6} | {'Buggy':>6} | {'Partial':>7} | {'T2-Pass':>7} | {'T1-Pass':>7} | Order"
     )
-    print("-" * 88)
-    for sid, spec in SCENARIOS.items():
+    print("-" * 96)
+    for sid, spec in target_map.items():
         r_empty = compute_episode_reward(verifier.verify(spec, EMPTY_NOOP_RULE), turn_idx=1, max_turns=2)
         r_buggy = compute_episode_reward(verifier.verify(spec, spec.naive_buggy_rule), turn_idx=1, max_turns=2)
         r_part = compute_episode_reward(verifier.verify(spec, spec.partial_rule), turn_idx=1, max_turns=2)
@@ -64,8 +65,9 @@ def cmd_calibrate_rewards() -> int:
         all_ok = all_ok and ordered
         status = "OK" if ordered else "FAIL"
         print(
-            f"{sid:<30} | {r_empty:>6.3f} | {r_buggy:>6.3f} | {r_part:>7.3f} | {r_t2:>7.3f} | {r_t1:>7.3f} | {status}"
+            f"{sid:<38} | {r_empty:>6.3f} | {r_buggy:>6.3f} | {r_part:>7.3f} | {r_t2:>7.3f} | {r_t1:>7.3f} | {status}"
         )
+    print(f"\nCalibrated {len(target_map)} scenarios | all_ok={all_ok}")
     return 0 if all_ok else 1
 
 
@@ -211,7 +213,8 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("demo", help="Run a 2-turn buggy -> verified refinement demo")
-    sub.add_parser("calibrate-rewards", help="Check monotonic reward ordering across all scenarios")
+    p_cal = sub.add_parser("calibrate-rewards", help="Check monotonic reward ordering across all scenarios")
+    p_cal.add_argument("--handcrafted-only", action="store_true", help="Calibrate only the 32 handcrafted scenarios")
 
     p_eval = sub.add_parser("eval", help="Run secret-free deterministic offline evaluation (3 seeds)")
     p_eval.add_argument("--predictions", default=None, help="Optional JSONL file with {scenario_id, turns:[...]}")
@@ -232,7 +235,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "demo":
         return cmd_demo()
     if args.command == "calibrate-rewards":
-        return cmd_calibrate_rewards()
+        return cmd_calibrate_rewards(handcrafted_only=args.handcrafted_only)
     if args.command == "eval":
         seeds = tuple(int(s.strip()) for s in args.seeds.split(",") if s.strip())
         return cmd_eval(args.predictions, args.preset, args.split, seeds, args.output)

@@ -53,11 +53,11 @@ A narrow local shortcut can fake Order-1 (*"push the brute into the pillar"*), w
 
 ---
 
-## WorldForgeBench v2 (32 Scenarios, Strict Zero-Leakage Split)
+## WorldForgeBench v2.1 (160 Scenarios, Strict Zero-Leakage Split & Unhinted Intents)
 
-Split strictly by **causal combination** (no reskins across splits), calibrated so every scenario satisfies monotonic reward ordering `Empty (0.180) < Buggy <= 0.516 < Partial (0.632–0.795) < Turn-2 Pass (0.900) < Turn-1 Pass (1.000)`:
+Split strictly by **causal combination** (no reskins across splits) with **unhinted natural-language `player_intent`s** (zero backticks or snake_case tag spoilers in player instructions), calibrated so every scenario satisfies monotonic reward ordering `Empty (0.180) < Buggy <= 0.516 < Partial < Turn-2 Pass (0.900) < Turn-1 Pass (1.000)`:
 
-* **`train` (18 scenarios)** — `S01–S04` + `T01–T14` ([`data/worldforge_train.jsonl`](data/worldforge_train.jsonl), [`data/worldforge_sft_train.jsonl`](data/worldforge_sft_train.jsonl)): covers all `SafeWorldAPI` primitives, counterfactuals, and single-substrate Order-2 ripples.
+* **`train` (146 scenarios)** — 18 handcrafted (`S01–S04`, `T01–T14`) + **128 procedural train variants (`P001–P128`)** ([`src/worldforge/procedural.py`](src/worldforge/procedural.py), [`data/worldforge_train.jsonl`](data/worldforge_train.jsonl), [`data/worldforge_sft_train.jsonl`](data/worldforge_sft_train.jsonl)): spans all 4 cardinal orientations (`east`, `west`, `north`, `south`), domain-randomized lexicons strictly disjoint from Dev/Test nouns, distractor entities, varied physical thresholds, and all 4 single-substrate ecological laws (`428` verifier-checked multi-turn SFT trajectories).
 * **`dev` (6 scenarios)** — `S05–S07` + `D08–D10` ([`data/worldforge_dev.jsonl`](data/worldforge_dev.jsonl)): unseen cross-mechanic combinations (mobile torch courier illuminating dark crypt `D08`, coin trap collapsing viaduct to block pursuit `D09`, dual wind-smoke + acoustic bell stealth `D10`).
 * **`test` — Sealed (8 scenarios)** — `X01–X08` ([`data/worldforge_test_sealed.jsonl`](data/worldforge_test_sealed.jsonl)): permanently held out until final freeze; includes twin-zone manipulation (`X05`) and the **Twin-Substrate Frozen Crypt Capstone (`X08`)** verifying two independent ecological ripples under independent single-factor counterfactuals.
 
@@ -83,13 +83,13 @@ Requires Python 3.11+. All core simulation, verification, reward calibration, an
 # 1. Run 2-turn compile -> diagnose -> refine demo
 PYTHONPATH=src python -m worldforge.cli demo
 
-# 2. Verify monotonic reward calibration across all 32 scenarios
+# 2. Verify monotonic reward calibration across all 160 scenarios (~2s)
 PYTHONPATH=src python -m worldforge.cli calibrate-rewards
 
 # 3. Secret-free deterministic offline evaluation (3 fixed seeds)
 PYTHONPATH=src python -m worldforge.cli eval --preset reference --split dev --seeds 11,29,47
 
-# 4. Build verified Train-only Cold-Start SFT dataset (108 trajectories, 0 dev/test leakage)
+# 4. Build verified Train-only Cold-Start SFT dataset (428 trajectories across 146 train scenarios, 0 dev/test leakage)
 PYTHONPATH=src python scripts/build_sft_dataset.py
 
 # 5. Export 4-substrate side-by-side web replay pack for `viewer/index.html`
@@ -97,7 +97,7 @@ PYTHONPATH=src python -m worldforge.cli export-replay \
     --scenario S07_living_river_ripple,D08_dark_crypt_torch_carrier,D09_collapse_bridge_cut_pursuit,D10_wind_mist_courtyard_stealth \
     --output viewer/worldforge_replays.js
 
-# 6. Run full test suite (13 tests: AST safety, counterfactuals, Order-2 ripples, Halo contract, SFT zero-leakage)
+# 6. Run full test suite (14 tests: AST safety, counterfactuals, Order-2 ripples, unhinted intents, procedural zero-leakage, Halo contract)
 PYTHONPATH=src python -m unittest discover -s tests -v
 ```
 
@@ -126,7 +126,7 @@ PYTHONPATH=src python -m unittest discover -s tests -v
 * `src/worldforge/world.py` — Deterministic headless 2D physics, shared `WorldZone` substrates, and autonomous ecological agents.
 * `src/worldforge/sandbox_compiler.py` — AST whitelist compiler & physics-bounded `SafeWorldAPI`.
 * `src/worldforge/verifier.py` — 4-gate verifier with line-numbered runtime tracebacks & anti-exploit guards.
-* `src/worldforge/scenarios.py`, `scenarios_train.py`, `scenarios_eval.py` — 32-scenario `WorldForgeBench v2` (`18 train / 6 dev / 8 sealed test`).
+* `src/worldforge/scenarios.py`, `scenarios_train.py`, `scenarios_eval.py`, `procedural.py` — 160-scenario `WorldForgeBench v2.1` (`146 train [18 handcrafted + 128 procedural] / 6 dev / 8 sealed test`) with unhinted natural-language intents.
 * `src/worldforge/halo_env.py` — Native Halo 1.3.0 `EnvironmentBase` adapter (`_reset_single`, `_step_single`, `_grade_episode`, `rollout_metrics`).
 * `configs/` — Halo 1.3.0 SFT & Environmental GRPO flat YAML configs.
 * `scripts/` — Train-only SFT builder, last-turn-masked LoRA trainer, Halo GRPO launcher, Modal serverless runner, local rollout/Q2 ablation runner.

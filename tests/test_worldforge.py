@@ -14,8 +14,9 @@ from worldforge.halo_env import (
     compute_episode_reward,
     export_halo_jsonl,
 )
+from worldforge.procedural import PROCEDURAL_TRAIN_SCENARIOS, RESERVED_EVAL_KINDS
 from worldforge.sandbox_compiler import SafeRuleCompiler
-from worldforge.scenarios import SCENARIOS
+from worldforge.scenarios import HANDCRAFTED_SCENARIOS, SCENARIOS
 from worldforge.verifier import RuleVerifier
 
 EMPTY_NOOP = "```python\ndef on_tick(api):\n    pass\n```"
@@ -177,14 +178,16 @@ def on_tick(api):
         self.assertIn("IndexError", diag)
 
     def test_worldforge_bench_v2_splits_and_twin_substrate_capstone(self) -> None:
-        splits = {"train": [], "dev": [], "test": []}
-        for sid, spec in SCENARIOS.items():
-            self.assertIn(spec.split, splits)
-            splits[spec.split].append(sid)
-        self.assertEqual(len(splits["train"]), 18)
-        self.assertEqual(len(splits["dev"]), 6)
-        self.assertEqual(len(splits["test"]), 8)
-        self.assertEqual(len(SCENARIOS), 32)
+        hc_splits = {"train": [], "dev": [], "test": []}
+        for sid, spec in HANDCRAFTED_SCENARIOS.items():
+            self.assertIn(spec.split, hc_splits)
+            hc_splits[spec.split].append(sid)
+        self.assertEqual(len(hc_splits["train"]), 18)
+        self.assertEqual(len(hc_splits["dev"]), 6)
+        self.assertEqual(len(hc_splits["test"]), 8)
+        self.assertEqual(len(HANDCRAFTED_SCENARIOS), 32)
+        self.assertEqual(len(PROCEDURAL_TRAIN_SCENARIOS), 128)
+        self.assertEqual(len(SCENARIOS), 160)
 
         # Verify all 4 living-world ecological substrates + Twin-Substrate Capstone (X08) never hardcode ecosystem actors
         for sid, forbidden_tokens in [
@@ -205,6 +208,29 @@ def on_tick(api):
             self.assertTrue(ref_res.passed_all, f"{sid} reference failed:\n{ref_res.format_feedback()}")
             self.assertFalse(part_res.passed_all, f"{sid} partial shortcut should NOT pass all gates!")
 
+    def test_unhinted_natural_language_intents_and_zero_procedural_leakage(self) -> None:
+        # 1. Zero backticks or snake_case tag spoilers in player_intent across ALL 160 scenarios
+        for sid, spec in SCENARIOS.items():
+            self.assertNotIn("`", spec.player_intent, f"{sid} has backtick tag spoiler in player_intent")
+            self.assertNotIn("_", spec.player_intent, f"{sid} has snake_case spoiler in player_intent")
+
+        # 2. Procedural train generator stays strictly train-only, 4-way oriented, disjoint from eval nouns & ecosystem actors
+        orients_seen = set()
+        forbidden_eco = ("scavenger", "food_cache", "night_stalker", "villager", "patrol_raider", "scout", "herd")
+        eval_ids = {sid for sid, sp in HANDCRAFTED_SCENARIOS.items() if sp.split != "train"}
+        for sid, spec in PROCEDURAL_TRAIN_SCENARIOS.items():
+            self.assertEqual(spec.split, "train")
+            self.assertNotIn(sid, eval_ids)
+            w = spec.build_positive_world(11)
+            kinds = {e.kind for e in w.entities.values()} | {z.kind for z in w.zones.values()}
+            self.assertEqual(kinds & RESERVED_EVAL_KINDS, set(), f"{sid} leaked reserved eval kinds")
+            for eco in forbidden_eco:
+                self.assertNotIn(eco, spec.reference_rule, f"{sid} reference hardcoded ecosystem actor '{eco}'")
+            for ori in ("east", "west", "north", "south"):
+                if sid.endswith(f"_{ori}"):
+                    orients_seen.add(ori)
+        self.assertEqual(orients_seen, {"east", "west", "north", "south"})
+
     def test_standalone_wrapper_and_dataset_export(self) -> None:
         env = WorldForgeRLEnvironment(max_turns=2)
         env.reset("S01_torch_goblin_courier")
@@ -217,7 +243,7 @@ def on_tick(api):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "train.jsonl"
             n = export_halo_jsonl(out, splits=("train",))
-            self.assertEqual(n, 18)
+            self.assertEqual(n, 146)
             first = json.loads(out.read_text(encoding="utf-8").splitlines()[0])
             self.assertEqual(first["split"], "train")
 
@@ -230,8 +256,11 @@ def on_tick(api):
         mod = importlib.util.module_from_spec(spec_loader)
         spec_loader.loader.exec_module(mod)
 
-        rows = mod.build_train_sft_rows()
-        self.assertEqual(len(rows), 108)  # 18 train scenarios x 6 verified trajectories
+        rows_hc = mod.build_train_sft_rows(include_procedural=False)
+        self.assertEqual(len(rows_hc), 108)  # 18 handcrafted train scenarios x 6 verified trajectories
+
+        rows = mod.build_train_sft_rows(include_procedural=True)
+        self.assertEqual(len(rows), 428)  # 108 handcrafted + 320 stratified procedural trajectories across 146 train scenarios
         non_train_ids = {sid for sid, sp in SCENARIOS.items() if sp.split != "train"}
         for row in rows:
             self.assertEqual(row["split"], "train")

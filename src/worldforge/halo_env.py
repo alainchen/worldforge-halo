@@ -80,7 +80,16 @@ Output ONLY a single ```python ... ``` code block (under 35 lines, minimal comme
 
 `api.entities(kind=None, tag=None)` returns `EntityView` objects with read-only attributes:
   `e.id, e.kind, e.x, e.y, e.vx, e.vy, e.radius, e.hp, e.max_hp, e.friction, e.alive, e.tags`
-All API methods accept either `e.id` (str) or `e` (`EntityView`).
+`api.zones(kind=None, tag=None)` returns `ZoneView` objects with read-only attributes and helper:
+  `z.id, z.kind, z.x_min, z.y_min, z.x_max, z.y_max, z.friction, z.tags, z.contains(x, y)`
+All API methods accept either an ID string or an `EntityView`/`ZoneView` directly.
+
+Engine world-substrate laws (perceived automatically by autonomous background actors — never hardcode background actors):
+- Freezing water/wet terrain zones: `api.transform_zone(z, add_tags=["walkable_ice"], remove_tags=["impassable_water"], friction=0.05)`
+- Illuminating dark zones: `api.transform_zone(z, add_tags=["lit_zone"], remove_tags=["dark_zone"])`
+- Sealing passages with collapsed rubble: `api.transform_zone(z, add_tags=["blocked_path", "solid_cover"])`
+- Filling open zones with smoke cover: `api.transform_zone(z, add_tags=["smoke_zone"])`
+- Emitting physical sound pulses: `api.spawn_effect(effect_id, "sound_wave", x, y, radius, tags=["acoustic"])`
 
 Available `SafeWorldAPI` methods:
 - Queries:

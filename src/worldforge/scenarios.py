@@ -1298,9 +1298,9 @@ SCENARIOS: dict[str, ScenarioSpec] = {
         split="dev",
         category="world_substrate_and_ecological_ripple",
         player_intent=(
-            "Freeze the river zone so the charging brute loses traction, slides into the cracked watchtower pillar "
-            "and takes falling-rubble damage. Update the shared river terrain substrate cleanly (`walkable_ice`, removing "
-            "`impassable_water`) rather than writing a brute-only shortcut so the rest of the running world naturally reacts."
+            "Freeze the river solid in the charging brute's path so it loses footing, skids into the cracked "
+            "watchtower pillar, and gets hit by falling rubble — turning the river itself into walkable ice "
+            "so the rest of the running world naturally reacts."
         ),
         world_summary=(
             "Shared Zone: river (wet/impassable_water dividing West & East banks). "
@@ -1332,3 +1332,10 @@ from worldforge.scenarios_eval import EVAL_EXTRA_SCENARIOS as _EVAL_EXTRA_SCENAR
 
 SCENARIOS.update(_TRAIN_EXTRA_SCENARIOS)
 SCENARIOS.update(_EVAL_EXTRA_SCENARIOS)
+
+HANDCRAFTED_SCENARIOS: dict[str, ScenarioSpec] = dict(SCENARIOS)
+
+# Register Train-only Procedural Scenario Generator (128 orientation/lexicon/parameter variants; zero Dev/Test overlap)
+from worldforge.procedural import PROCEDURAL_TRAIN_SCENARIOS  # noqa: E402
+
+SCENARIOS.update(PROCEDURAL_TRAIN_SCENARIOS)
